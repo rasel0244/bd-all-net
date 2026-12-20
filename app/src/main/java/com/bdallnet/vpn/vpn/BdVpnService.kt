@@ -145,6 +145,31 @@ class BdVpnService : VpnService() {
                         LogStore.info("SlowDNS: SSH session established")
                         SshConnector(client)
                     }
+                    profile.protocol.usesXray &&
+                        profile.dnsDomain.isNotBlank() &&
+                        profile.publicKey.isNotBlank() -> {
+                        LogStore.info(
+                            "SlowDNS: checking resolver (${profile.resolverMode.label}) " +
+                                "and DNS type (${profile.dnsType.label}) with real probes"
+                        )
+                        val resolved = SlowDnsProbe.resolveForConnect(this, profile)
+                        LogStore.info(
+                            "SlowDNS: selected resolver ${resolved.resolver}, " +
+                                "DNS type ${resolved.dnsType.label} (${resolved.detail})"
+                        )
+                        val tunnel = DnsttRunner(this)
+                        val localPort = tunnel.start(profile, resolved.resolver)
+                        dnstt = tunnel
+                        LogStore.info("SlowDNS: starting ${profile.protocol.label} over the DNS tunnel")
+                        val runner = XrayRunner(this)
+                        val socksPort = runner.start(
+                            profile,
+                            endpointHost = "127.0.0.1",
+                            endpointPort = localPort
+                        )
+                        xray = runner
+                        Socks5Connector("127.0.0.1", socksPort)
+                    }
                     else -> {
                         val runner = XrayRunner(this)
                         val socksPort = runner.start(profile)

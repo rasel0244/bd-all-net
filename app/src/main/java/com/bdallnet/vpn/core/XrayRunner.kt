@@ -16,13 +16,13 @@ class XrayRunner(private val context: Context) {
     var socksPort: Int = 0
         private set
 
-    fun start(profile: Profile): Int {
+    fun start(profile: Profile, endpointHost: String? = null, endpointPort: Int? = null): Int {
         val binary = NativeCores.xrayPath(context)
             ?: throw IllegalStateException("Xray core is missing from this build (arm64-v8a)")
 
         val port = findFreePort()
         val configFile = File(context.filesDir, "xray-config.json")
-        configFile.writeText(buildConfig(profile, port).toString(2))
+        configFile.writeText(buildConfig(profile, port, endpointHost, endpointPort).toString(2))
 
         val pb = ProcessBuilder(binary, "run", "-c", configFile.absolutePath)
             .redirectErrorStream(true)
@@ -56,9 +56,14 @@ class XrayRunner(private val context: Context) {
         tail = null
     }
 
-    private fun buildConfig(profile: Profile, socksPort: Int): JSONObject {
-        val host = profile.server.trim()
-        val port = profile.port
+    private fun buildConfig(
+        profile: Profile,
+        socksPort: Int,
+        endpointHost: String? = null,
+        endpointPort: Int? = null
+    ): JSONObject {
+        val host = endpointHost?.trim()?.takeIf { it.isNotBlank() } ?: profile.server.trim()
+        val port = endpointPort ?: profile.port
 
         val streamSettings = JSONObject()
         streamSettings.put("network", if (profile.wsPath.isNotBlank()) "ws" else "tcp")

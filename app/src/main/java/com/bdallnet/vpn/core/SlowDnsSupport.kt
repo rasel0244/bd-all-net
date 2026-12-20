@@ -15,10 +15,27 @@ object SlowDnsSupport {
         }
     }
 
-    /** Normalize a resolver spec to host:port (default port 53). */
+    /**
+     * Normalize a resolver spec to host:port (default port 53). A comma
+     * separated chain is normalized entry by entry; "auto" is ignored.
+     */
     fun normalizeResolver(raw: String, fallbackServer: String): String {
         val value = raw.trim().ifBlank { fallbackServer.trim() }
         if (value.isBlank()) return value
+        return value.split(',').mapNotNull { part ->
+            val item = part.trim()
+            if (item.isBlank() || item.equals("auto", ignoreCase = true)) null else normalizeSingleResolver(item)
+        }.joinToString(",")
+    }
+
+    /** The individual host:port entries of a (possibly chained) resolver spec. */
+    fun normalizeResolverChain(raw: String, fallbackServer: String): List<String> =
+        normalizeResolver(raw, fallbackServer)
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+
+    private fun normalizeSingleResolver(value: String): String {
         if (value.startsWith("[")) {
             return if (value.contains("]:")) value else "$value:53"
         }

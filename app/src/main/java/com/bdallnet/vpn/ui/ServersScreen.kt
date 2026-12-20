@@ -1,5 +1,7 @@
 package com.bdallnet.vpn.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +30,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
@@ -61,6 +64,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.bdallnet.vpn.core.SlowDnsProbe
 import com.bdallnet.vpn.data.ProfileRepository
+import com.bdallnet.vpn.data.VdnsImporter
 import com.bdallnet.vpn.model.DnsType
 import com.bdallnet.vpn.model.Profile
 import com.bdallnet.vpn.model.Protocol
@@ -69,6 +73,8 @@ import com.bdallnet.vpn.ui.theme.BdColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private data class ImportNotice(val text: String, val isError: Boolean)
 
 @Composable
 fun ServersScreen(
@@ -79,6 +85,55 @@ fun ServersScreen(
     var editing by remember { mutableStateOf<Profile?>(null) }
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Profile?>(null) }
+    var importing by remember { mutableStateOf(false) }
+    var importNotice by remember { mutableStateOf<ImportNotice?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            importing = true
+            importNotice = null
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val parsed = VdnsImporter.importFromUri(context, uri)
+                        ProfileRepository.importProfiles(parsed)
+                    }
+                }
+                importing = false
+                importNotice = result.fold(
+                    onSuccess = { outcome ->
+                        val added = outcome.added.size
+                        val skipped = outcome.duplicates.size
+                        when {
+                            added > 0 && skipped > 0 -> ImportNotice(
+                                "Imported $added server${if (added == 1) "" else "s"} from .vdns. " +
+                                    "Skipped $skipped duplicate${if (skipped == 1) "" else "s"}.",
+                                false
+                            )
+                            added > 0 -> ImportNotice(
+                                "Imported $added server${if (added == 1) "" else "s"} from .vdns.",
+                                false
+                            )
+                            else -> ImportNotice(
+                                "Already imported — $skipped duplicate server${if (skipped == 1) "" else "s"} skipped.",
+                                false
+                            )
+                        }
+                    },
+                    onFailure = { error ->
+                        ImportNotice(
+                            error.message ?: "Could not import this .vdns file.",
+                            true
+                        )
+                    }
+                )
+            }
+        }
+    }
 
     Column(Modifier.fillMaxSize()) {
         AppHeader(
@@ -102,8 +157,76 @@ fun ServersScreen(
         )
         Spacer(Modifier.height(14.dp))
 
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (importing) BdColors.TealDeep else BdColors.Teal,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .clickable(enabled = !importing) {
+                    importNotice = null
+                    importLauncher.launch(arrayOf("*/*"))
+                }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 15.dp, horizontal = 16.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.FolderOpen,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = if (importing) "Importing…" else "Import Config (.vdns)",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        val notice = importNotice
+        if (notice != null) {
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (notice.isError) Color(0xFFFDECEA) else BdColors.TealSoft,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = notice.text,
+                        color = if (notice.isError) BdColors.Danger else BdColors.TealDeep,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { importNotice = null }) {
+                        Text(
+                            "Dismiss",
+                            color = if (notice.isError) BdColors.Danger else BdColors.TealDeep,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+
         if (profiles.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     IconBubble(Icons.Outlined.Dns, size = 64)
                     Spacer(Modifier.height(14.dp))
@@ -118,6 +241,7 @@ fun ServersScreen(
             }
         } else {
             LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f),
                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {

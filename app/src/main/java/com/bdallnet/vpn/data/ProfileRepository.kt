@@ -85,6 +85,23 @@ object ProfileRepository {
         persist(list)
     }
 
+    /**
+     * Append parsed .vdns profiles, skipping any configuration that is already
+     * stored (same protocol, endpoint, credentials, transport and tunnel).
+     * Existing profiles and the active selection are left untouched.
+     */
+    fun importProfiles(parsed: List<Profile>): VdnsImportOutcome {
+        load()
+        val outcome = VdnsImporter.merge(parsed, _profiles.value)
+        if (outcome.added.isNotEmpty()) {
+            val list = _profiles.value + outcome.added
+            _profiles.value = list
+            if (_activeId.value == null) setActive(outcome.added.first().id)
+            persist(list)
+        }
+        return outcome
+    }
+
     private fun persist(list: List<Profile>) {
         val arr = JSONArray()
         list.forEach { arr.put(it.toJson()) }

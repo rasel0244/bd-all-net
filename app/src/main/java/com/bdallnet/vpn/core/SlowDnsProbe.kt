@@ -68,18 +68,32 @@ object SlowDnsProbe {
 
         val manualResolver = profile.resolverMode == ResolverMode.MANUAL && profile.resolver.trim().isNotBlank()
         if (manualResolver) {
-            val resolver = SlowDnsSupport.normalizeResolver(profile.resolver, profile.server)
-            LogStore.info("SlowDNS: manual resolver $resolver")
-            val answer = query(resolver, probeName(domain), 16, 1800)
-            LogStore.info("SlowDNS: manual resolver check $resolver -> ${answer.detail}")
-            if (!answer.ok) {
+            val chain = SlowDnsSupport.normalizeResolverChain(profile.resolver, profile.server)
+            if (chain.isEmpty()) {
+                throw IllegalStateException("Manual DNS resolver address is required.")
+            }
+            var chosen: String? = null
+            var chosenAnswer: DnsAnswer? = null
+            val failures = mutableListOf<String>()
+            for (candidate in chain) {
+                val answer = query(candidate, probeName(domain), 16, 1800)
+                LogStore.info("SlowDNS: manual resolver check $candidate -> ${answer.detail}")
+                if (answer.ok) {
+                    chosen = candidate
+                    chosenAnswer = answer
+                    break
+                }
+                failures += "$candidate (${answer.detail})"
+            }
+            if (chosen == null || chosenAnswer == null) {
                 throw IllegalStateException(
-                    "Manual resolver $resolver did not answer a real DNS query: ${answer.detail}. " +
+                    "Manual resolver ${failures.joinToString("; ")} did not answer a real DNS query. " +
                         "Check the address or switch DNS Resolver to Automatic."
                 )
             }
-            val type = resolveType(context, profile, resolver, tunnelAlreadyVerified = false)
-            return Resolved(resolver, type, answer.latencyMs, "manual resolver")
+            LogStore.info("SlowDNS: manual resolver $chosen")
+            val type = resolveType(context, profile, chosen, tunnelAlreadyVerified = false)
+            return Resolved(chosen, type, chosenAnswer.latencyMs, "manual resolver")
         }
 
         // Automatic resolver selection: real DNS probe + real dnstt tunnel
@@ -100,6 +114,17 @@ object SlowDnsProbe {
             if (!answer.ok) {
                 lastFailure = "$candidate: ${answer.detail}"
                 continue
+            }
+            if (profile.protocol.usesXray) {
+                // Xray-over-SlowDNS: the demux routes the stream to HTTP/TLS,
+                // not SSH, so validate the resolver with the real DNS reply
+                // instead of expecting an SSH banner through the tunnel.
+                val type = resolveType(context, profile, candidate, tunnelAlreadyVerified = true)
+                LogStore.info(
+                    "SlowDNS auto: [${index}] $candidate passed DNS probe in ${answer.latencyMs} ms " +
+                        "(${answer.detail})"
+                )
+                return Resolved(candidate, type, answer.latencyMs, "DNS probe (${answer.detail})")
             }
             val tunnel = testTunnel(context, profile, candidate, 4500)
             if (tunnel.ok) {
@@ -127,6 +152,12 @@ object SlowDnsProbe {
         val domain = profile.dnsDomain.trim()
         return when (val selected = profile.dnsType) {
             DnsType.AUTO -> {
+                if (profile.protocol.usesXray) {
+                    // Xray-over-SlowDNS: the tunnel carries HTTP/TLS, so the
+                    // SSH-banner probe does not apply; TXT is the usable type.
+                    LogStore.info("SlowDNS auto: selected DNS type TXT for Xray-over-SlowDNS")
+                    return DnsType.TXT
+                }
                 // Verify the TXT/DNSTT tunnel path through the chosen resolver.
                 if (!tunnelAlreadyVerified) {
                     val check = testTunnel(context, profile, resolver, 6000)
@@ -178,13 +209,19 @@ object SlowDnsProbe {
     private fun candidates(context: Context, profile: Profile): List<String> {
         val result = LinkedHashSet<String>()
         fun add(raw: String?) {
-            val normalized = SlowDnsSupport.normalizeResolver(raw ?: "", profile.server)
-            if (normalized.isNotBlank()) result.add(normalized)
+            for (normalized in SlowDnsSupport.normalizeResolverChain(raw ?: "", profile.server)) {
+                if (!isLoopbackResolver(normalized)) result.add(normalized)
+            }
         }
         if (profile.server.trim().isNotBlank()) add(profile.server)
         systemResolvers(context).forEach { add(it) }
         publicResolvers.forEach { add(it) }
         return result.toList()
+    }
+
+    private fun isLoopbackResolver(spec: String): Boolean {
+        val host = SlowDnsSupport.parseHostPort(spec)?.host?.lowercase() ?: return false
+        return host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" || host.startsWith("127.")
     }
 
     private fun systemResolvers(context: Context): List<String> {
