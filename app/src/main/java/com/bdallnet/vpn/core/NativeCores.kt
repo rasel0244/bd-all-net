@@ -1,0 +1,83 @@
+package com.bdallnet.vpn.core
+
+import android.content.Context
+import com.bdallnet.vpn.data.LogStore
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.util.Collections
+
+/**
+ * The VPN cores (Xray-core and the dnstt client) ship inside the APK as
+ * arm64-v8a native libraries so Android extracts them into nativeLibraryDir,
+ * where they are allowed to be executed.
+ */
+object NativeCores {
+
+    fun xrayPath(context: Context): String? = resolve(context, "libxray.so")
+
+    fun dnsttPath(context: Context): String? = resolve(context, "libdnstt.so")
+
+    private fun resolve(context: Context, name: String): String? {
+        val dir = context.applicationInfo.nativeLibraryDir ?: return null
+        val file = File(dir, name)
+        if (!file.exists()) return null
+        if (!file.canExecute()) {
+            runCatching { file.setExecutable(true, false) }
+        }
+        return file.absolutePath
+    }
+}
+
+internal class ProcessTail(
+    private val process: Process,
+    private val tag: String,
+    private val onLine: (String) -> Unit
+) {
+    private val lines = Collections.synchronizedList(ArrayList<String>())
+
+    fun start() {
+        val t = Thread {
+            runCatching {
+                BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        synchronized(lines) {
+                            lines.add(line)
+                            while (lines.size > 120) lines.removeAt(0)
+                        }
+                        onLine(line)
+                        line = reader.readLine()
+                    }
+                }
+            }
+        }
+        t.isDaemon = true
+        t.name = "proc-$tag"
+        t.start()
+    }
+
+    fun tail(count: Int = 6): String = synchronized(lines) {
+        lines.takeLast(count).joinToString("\n")
+    }
+}
+
+internal fun waitForTcpPort(port: Int, timeoutMs: Long, alive: () -> Boolean): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+        if (!alive()) return false
+        try {
+            java.net.Socket().use { s ->
+                s.connect(java.net.InetSocketAddress("127.0.0.1", port), 400)
+                return true
+            }
+        } catch (_: Throwable) {
+            Thread.sleep(150)
+        }
+    }
+    return false
+}
+
+internal fun drainQuietly(process: Process) {
+    runCatching { process.errorStream?.close() }
+}

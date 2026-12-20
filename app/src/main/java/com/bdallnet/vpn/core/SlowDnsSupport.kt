@@ -1,0 +1,56 @@
+package com.bdallnet.vpn.core
+
+/** Shared helpers for the SlowDNS (dnstt) client and its connectivity probes. */
+object SlowDnsSupport {
+
+    /** dnstt expects 64 hex digits; accept a base64 key and convert it. */
+    fun normalizePubkey(raw: String): String {
+        val cleaned = raw.trim().replace(":", "").replace(" ", "")
+        if (Regex("^[0-9a-fA-F]{64}$").matches(cleaned)) return cleaned.lowercase()
+        return try {
+            val bytes = android.util.Base64.decode(cleaned, android.util.Base64.DEFAULT)
+            if (bytes.size == 32) bytes.joinToString("") { "%02x".format(it) } else cleaned
+        } catch (_: Throwable) {
+            cleaned
+        }
+    }
+
+    /** Normalize a resolver spec to host:port (default port 53). */
+    fun normalizeResolver(raw: String, fallbackServer: String): String {
+        val value = raw.trim().ifBlank { fallbackServer.trim() }
+        if (value.isBlank()) return value
+        if (value.startsWith("[")) {
+            return if (value.contains("]:")) value else "$value:53"
+        }
+        val colons = value.count { it == ':' }
+        return when {
+            colons == 0 -> "$value:53"
+            colons == 1 -> value
+            else -> "[$value]:53" // bare IPv6 literal
+        }
+    }
+
+    data class HostPort(val host: String, val port: Int)
+
+    /** Parse host:port, host, [ipv6]:port or ipv6. Returns null for an empty host. */
+    fun parseHostPort(spec: String): HostPort? {
+        val value = spec.trim()
+        if (value.isEmpty()) return null
+        if (value.startsWith("[")) {
+            val end = value.indexOf(']')
+            if (end <= 1) return null
+            val host = value.substring(1, end)
+            val port = value.substring(end + 1).removePrefix(":").toIntOrNull()?.takeIf { it in 1..65535 } ?: 53
+            return HostPort(host, port)
+        }
+        val first = value.indexOf(':')
+        val last = value.lastIndexOf(':')
+        if (first == -1) return HostPort(value, 53)
+        if (first == last) {
+            val host = value.substring(0, first)
+            val port = value.substring(first + 1).toIntOrNull()?.takeIf { it in 1..65535 } ?: 53
+            return if (host.isBlank()) null else HostPort(host, port)
+        }
+        return HostPort(value, 53) // bare IPv6
+    }
+}

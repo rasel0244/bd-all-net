@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BD All Net</string>
+    <string name="vpn_notification_channel">VPN connection</string>
+    <string name="vpn_notification_title">BD All Net</string>
+</resources>

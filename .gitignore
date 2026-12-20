@@ -1,0 +1,20 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Release signing material must never be committed
+keystore/
+signing/
+*.jks
+*.keystore
+*.p12
+*.pfx
+signing.properties
+keystore.properties
+release-assets/
+
+.kotlin/
