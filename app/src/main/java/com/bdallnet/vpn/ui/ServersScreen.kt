@@ -1,5 +1,6 @@
 package com.bdallnet.vpn.ui
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -64,7 +65,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.bdallnet.vpn.core.SlowDnsProbe
 import com.bdallnet.vpn.data.ProfileRepository
-import com.bdallnet.vpn.data.VdnsImporter
 import com.bdallnet.vpn.model.DnsType
 import com.bdallnet.vpn.model.Profile
 import com.bdallnet.vpn.model.Protocol
@@ -74,65 +74,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private data class ImportNotice(val text: String, val isError: Boolean)
+data class ImportNotice(val text: String, val isError: Boolean)
 
 @Composable
 fun ServersScreen(
     profiles: List<Profile>,
     activeId: String?,
-    onSelect: (Profile) -> Unit
+    onSelect: (Profile) -> Unit,
+    importing: Boolean = false,
+    importNotice: ImportNotice? = null,
+    onDismissImportNotice: () -> Unit = {},
+    onImportUri: (Uri) -> Unit = {}
 ) {
     var editing by remember { mutableStateOf<Profile?>(null) }
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Profile?>(null) }
-    var importing by remember { mutableStateOf(false) }
-    var importNotice by remember { mutableStateOf<ImportNotice?>(null) }
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            importing = true
-            importNotice = null
-            scope.launch {
-                val result = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val parsed = VdnsImporter.importFromUri(context, uri)
-                        ProfileRepository.importProfiles(parsed)
-                    }
-                }
-                importing = false
-                importNotice = result.fold(
-                    onSuccess = { outcome ->
-                        val added = outcome.added.size
-                        val skipped = outcome.duplicates.size
-                        when {
-                            added > 0 && skipped > 0 -> ImportNotice(
-                                "Imported $added server${if (added == 1) "" else "s"} from .vdns. " +
-                                    "Skipped $skipped duplicate${if (skipped == 1) "" else "s"}.",
-                                false
-                            )
-                            added > 0 -> ImportNotice(
-                                "Imported $added server${if (added == 1) "" else "s"} from .vdns.",
-                                false
-                            )
-                            else -> ImportNotice(
-                                "Already imported — $skipped duplicate server${if (skipped == 1) "" else "s"} skipped.",
-                                false
-                            )
-                        }
-                    },
-                    onFailure = { error ->
-                        ImportNotice(
-                            error.message ?: "Could not import this .vdns file.",
-                            true
-                        )
-                    }
-                )
-            }
-        }
+        if (uri != null) onImportUri(uri)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -164,7 +125,7 @@ fun ServersScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
                 .clickable(enabled = !importing) {
-                    importNotice = null
+                    onDismissImportNotice()
                     importLauncher.launch(arrayOf("*/*"))
                 }
         ) {
@@ -212,7 +173,7 @@ fun ServersScreen(
                         lineHeight = 18.sp,
                         modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = { importNotice = null }) {
+                    TextButton(onClick = onDismissImportNotice) {
                         Text(
                             "Dismiss",
                             color = if (notice.isError) BdColors.Danger else BdColors.TealDeep,

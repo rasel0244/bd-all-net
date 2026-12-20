@@ -73,13 +73,18 @@ object VdnsImporter {
                 } else null
             }
         }.getOrNull()
-        return queried?.takeIf { it.isNotBlank() }
-            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-            ?: "config.vdns"
+        val suffix = uri.lastPathSegment
+            ?.substringAfterLast('/')
+            ?.takeIf { it.lowercase(Locale.ROOT).endsWith(".vdns") }
+        return queried?.takeIf { it.isNotBlank() } ?: suffix ?: "config.vdns"
     }
 
     /** Read the picked document and parse every profile it contains. */
     fun importFromUri(context: Context, uri: Uri): List<Profile> {
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "content" && scheme != "file") {
+            throw VdnsException("Unsupported file source. Open a .vdns file from a file provider.")
+        }
         val name = fileName(context, uri)
         if (!name.lowercase(Locale.ROOT).endsWith(".vdns")) {
             throw VdnsException("Please select a .vdns config file (selected: $name).")
