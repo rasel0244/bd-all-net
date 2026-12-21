@@ -58,21 +58,47 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "push" ]; then
             TAG="$REF_NAME"
             VERSION="${TAG#v}"
-            VERSION_CODE=$(python3 - "$VERSION" <<'PY'
-          import re, sys
-          value = sys.argv[1]
-          match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-.][0-9A-Za-z.-]+)?", value)
-          if not match:
-              raise SystemExit("Invalid tag version: " + value)
-          major, minor, patch = map(int, match.group(1, 2, 3))
-          print(major * 10000 + minor * 100 + patch)
+            # versionCode is a monotonic integer published in the release's
+            # latest.json (1, 2, ... 7, 8), not semver-derived. Continue from
+            # the latest published release so a tag push cannot produce a
+            # mismatched code such as 10007 or collide with an older release.
+            LATEST_RELEASE=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${REPOSITORY}/releases/latest" 2>/dev/null || true)
+            LATEST_MANIFEST_URL=$(python3 - "$LATEST_RELEASE" <<'PY'
+          import json, sys
+          try:
+              data = json.loads(sys.argv[1] or "{}")
+          except Exception:
+              data = {}
+          for asset in data.get("assets", []):
+              if asset.get("name") == "latest.json":
+                  print(asset.get("browser_download_url", ""))
+                  break
           PY
           )
+            if [ -n "$LATEST_MANIFEST_URL" ]; then
+              LATEST_MANIFEST=$(curl -fsSL "$LATEST_MANIFEST_URL")
+              VERSION_CODE=$(python3 - "$LATEST_MANIFEST" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          code = int(data["versionCode"])
+          if code <= 0:
+              raise SystemExit("Invalid versionCode in latest latest.json")
+          print(code + 1)
+          PY
+          )
+            else
+              VERSION_CODE=1
+            fi
           else
             VERSION="$INPUT_VERSION"
             VERSION_CODE="$INPUT_VERSION_CODE"
