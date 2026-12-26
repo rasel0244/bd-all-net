@@ -228,17 +228,34 @@ jobs:
           # been uploaded and verified.
           WORK=$(mktemp -d)
           trap 'rm -rf "$WORK"' EXIT
-          if gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release.json" 2>/dev/null; then
-            echo "Release $TAG already exists; reusing it without recreating the release or tag."
+          find_release_id() {
+            gh api "repos/$REPOSITORY/releases?per_page=100" > "$WORK/releases.json"
+            python3 - "$WORK/releases.json" "$TAG" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          matches = [item for item in data if item.get("tag_name") == sys.argv[2]]
+          matches.sort(key=lambda item: (item.get("draft", False), item.get("id", 0)))
+          if matches:
+              print(matches[0].get("id", ""))
+          PY
+          }
+          RELEASE_ID=$(find_release_id)
+          if [ -n "$RELEASE_ID" ]; then
+            echo "Release $TAG already exists (id $RELEASE_ID); reusing it without recreating the release or tag."
           else
             echo "Release $TAG does not exist; creating it as a draft first."
             gh release create "$TAG" \
               --repo "$REPOSITORY" \
               --draft \
+              --target "$GITHUB_SHA" \
               --title "BD All Net $VERSION_NAME" \
               --notes "Signed release APK for BD All Net $VERSION_NAME (versionCode $VERSION_CODE). SHA-256 checksums and latest.json are attached."
-            gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release.json"
+            RELEASE_ID=$(find_release_id)
+            [ -n "$RELEASE_ID" ] || { echo "Could not locate draft release for $TAG" >&2; exit 1; }
           fi
+          # Draft releases are not returned by /releases/tags/{tag}; use the
+          # release id directly for all reads, uploads and the final publish.
+          gh api "repos/$REPOSITORY/releases/$RELEASE_ID" > "$WORK/release.json"
 
           shopt -s nullglob
           assets=(release-assets/*)
@@ -303,13 +320,17 @@ jobs:
 
             upload_ok=0
             for attempt in 1 2 3 4 5; do
-              if gh release upload "$TAG" "$asset" --repo "$REPOSITORY" --clobber; then
+              if gh api --method POST \
+                -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/octet-stream" \
+                --input "$asset" \
+                "https://uploads.github.com/repos/$REPOSITORY/releases/$RELEASE_ID/assets?name=$name" >/dev/null; then
                 upload_ok=1
                 break
               fi
               echo "Upload attempt $attempt failed for $name; retrying..." >&2
               # Remove any half-registered asset before retrying.
-              gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release.json" || true
+              gh api "repos/$REPOSITORY/releases/$RELEASE_ID" > "$WORK/release.json" || true
               while IFS=$'\t' read -r retry_id _rest; do
                 [ -n "$retry_id" ] || continue
                 gh api -X DELETE "repos/$REPOSITORY/releases/assets/$retry_id" >/dev/null || true
@@ -330,12 +351,12 @@ jobs:
             UPLOADED=$((UPLOADED + 1))
 
             # Refresh the asset snapshot after each upload.
-            gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release.json"
+            gh api "repos/$REPOSITORY/releases/$RELEASE_ID" > "$WORK/release.json"
           done
 
           # Verify every generated asset exists exactly once and re-download it
           # to confirm the remote bytes match the newly built assets.
-          gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release-final.json"
+          gh api "repos/$REPOSITORY/releases/$RELEASE_ID" > "$WORK/release-final.json"
           for asset in "${assets[@]}"; do
             name=$(basename "$asset")
             asset_id=$(python3 - "$WORK/release-final.json" "$name" <<'PY'
@@ -378,9 +399,11 @@ jobs:
 
           # Publish (or update) the target release only after assets are verified.
           if [[ "$VERSION_NAME" == *-* ]]; then
-            gh release edit "$TAG" --repo "$REPOSITORY" --draft=false --prerelease
+            gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
+              -F draft=false -F prerelease=true >/dev/null
           else
-            gh release edit "$TAG" --repo "$REPOSITORY" --draft=false --latest
+            gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
+              -F draft=false -F prerelease=false -F make_latest=true >/dev/null
           fi
           echo "Release $TAG ready: uploaded $UPLOADED asset(s), replaced $REPLACED asset(s), skipped $SKIPPED matching asset(s); all remote assets verified."
 
