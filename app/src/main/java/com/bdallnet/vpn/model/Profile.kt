@@ -17,13 +17,18 @@ enum class Protocol(val label: String, val defaultPort: Int) {
     val usesSsh: Boolean get() = this == SSH || this == SLOWDNS
 
     companion object {
-        fun of(name: String?): Protocol =
-            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: VLESS
+        fun of(name: String?): Protocol {
+            val raw = name?.trim().orEmpty()
+            if (raw.equals("DNSTT", ignoreCase = true)) return SLOWDNS
+            return entries.firstOrNull {
+                it.name.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true)
+            } ?: VLESS
+        }
     }
 }
 
 enum class ResolverMode(val label: String) {
-    AUTO("Automatic"),
+    AUTO("Automatic (AUTO)"),
     MANUAL("Manual");
 
     companion object {
@@ -36,23 +41,84 @@ enum class DnsType(
     val label: String,
     /** DNS QTYPE used for the real record probe, or null when unknown. */
     val qtype: Int?,
-    /** True only for record types the bundled dnstt core can actually tunnel over. */
-    val supported: Boolean
+    /** True for record types the bundled dnstt-client can actually tunnel over. */
+    val supported: Boolean,
+    /** Alternate names accepted from imports, e.g. 1FTunnel's "1F" for SVCB. */
+    val aliases: List<String> = emptyList()
 ) {
-    AUTO("Automatic", null, true),
-    DNSTT("DNSTT", 16, true),
-    TXT("TXT", 16, true),
-    NULL("NULL", 10, false),
+    AUTO("AUTO", null, true),
+    /** HTTP Custom RX mode = HTTPS (QTYPE 65); bundled client takes -type HTTPS. */
+    RX("RX", 65, true, listOf("HTTPS")),
+    /** HTTP Custom FT = DNSKEY (QTYPE 48); supported by the HC client. */
+    FT("FT", 48, false, listOf("DNSKEY")),
+    /** HTTP Custom VX mode = SVCB (QTYPE 64); bundled client takes -type SVCB. */
+    VX("VX", 64, true),
     ST("ST", null, false),
-    FT("FT", null, false),
-    RX("RX", null, false),
-    VX("VX", null, false),
-    A("A", 1, false),
-    AAAA("AAAA", 28, false);
+    TXT("TXT", 16, true),
+    NULL("NULL", 10, true),
+    NS("NS", 2, true),
+    CNAME("CNAME", 5, true),
+    MX("MX", 15, true),
+    SRV("SRV", 33, true),
+    A("A", 1, true),
+    AAAA("AAAA", 28, true),
+    /** 1FTunnel shows SVCB as "1F"; dnstt-client takes -type SVCB (QTYPE 64). */
+    SVCB("1F (SVCB)", 64, true, listOf("1F")),
+    /** Legacy persisted/imported value; tunneled as TXT. */
+    DNSTT("DNSTT (legacy)", 16, true);
+
+    /** True when the separate HTTP Custom HC client can tunnel this type. */
+    val hcSupported: Boolean
+        get() = this == AUTO || this == TXT || this == NULL || this == FT ||
+            this == RX || this == VX || this == SVCB
+
+    /** Argument passed to the separate HC client's -type flag. */
+    val hcArg: String
+        get() = when (this) {
+            RX -> "RX"
+            VX, SVCB -> "VX"
+            FT -> "FT"
+            NULL -> "NULL"
+            else -> "TXT"
+        }
+
+    /** Argument passed to dnstt-client's -type flag. */
+    val dnsttArg: String
+        get() = when (this) {
+            DNSTT -> "TXT"
+            RX -> "HTTPS"
+            VX -> "SVCB"
+            else -> name
+        }
 
     companion object {
-        fun of(name: String?): DnsType =
-            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO
+        /**
+         * Every DNS type shown in the editor, including the ones the bundled
+         * dnstt-client cannot tunnel over. The unsupported entries are rendered
+         * disabled with an explanation so the full reference list is visible
+         * without ever claiming false support. The legacy DNSTT value stays
+         * loadable/importable but is not offered for new profiles.
+         */
+        val menuEntries: List<DnsType> = entries.filter { it != DNSTT }
+
+        /** Supported choices for validation and error text. */
+        const val SUPPORTED_CHOICES = "AUTO, TXT, NULL, A, AAAA, NS, CNAME, MX, SRV, 1F (SVCB), RX or VX"
+
+        /** Choices supported by the separate HTTP Custom HC client. */
+        const val HC_CHOICES = "AUTO, TXT, NULL, FT, RX or VX"
+
+        /** Strict lookup for imports; returns null for an unknown type. */
+        fun parseExact(name: String?): DnsType? {
+            val raw = name?.trim().orEmpty()
+            if (raw.isEmpty()) return null
+            return entries.firstOrNull { type ->
+                type.name.equals(raw, ignoreCase = true) ||
+                    type.label.equals(raw, ignoreCase = true) ||
+                    type.aliases.any { it.equals(raw, ignoreCase = true) }
+            }
+        }
+
+        fun of(name: String?): DnsType = parseExact(name) ?: AUTO
     }
 }
 
@@ -66,6 +132,11 @@ data class Profile(
     val uuid: String = "",
     /** Trojan password, SSH password or SSH private key passphrase. */
     val password: String = "",
+    /**
+     * VLESS encryption value passed to Xray (`users[].encryption`).
+     * "none" for VLESS+TLS; a `mlkem768x25519plus...` key for VLESS without TLS.
+     */
+    val vlessEncryption: String = "none",
     /** SSH login. */
     val username: String = "",
     /** none | tls */
@@ -76,6 +147,8 @@ data class Profile(
     val wsHost: String = "",
     /** VMess legacy id; 0 for AEAD. */
     val alterId: Int = 0,
+    /** VMess cipher/security: auto, none, zero, aes-128-gcm or chacha20-poly1305. */
+    val vmessSecurity: String = "auto",
     /** SlowDNS (dnstt): tunnel domain, e.g. slowdns.example.com */
     val dnsDomain: String = "",
     /** SlowDNS: base64 or hex server public key printed by dnstt-server. */
@@ -86,11 +159,60 @@ data class Profile(
     val resolver: String = "",
     /** SlowDNS: automatic or manual DNS type selection. */
     val dnsType: DnsType = DnsType.AUTO,
+    /**
+     * Use the separate HTTP Custom SlowDNS HC client (proprietary HC release
+     * authentication). Standard SlowDNS/dnstt profiles keep this false.
+     */
+    val hcMode: Boolean = false,
+    /** SlowDNS HC: DNS/EDNS MTU advertised to the tunnel (HTTP Custom default 1232). */
+    val mtu: Int = 1232,
     /** 0 = unlimited. */
     val expiresAt: Long = 0L,
-    val remark: String = ""
+    val remark: String = "",
+    /**
+     * True when the profile was imported from an encrypted `.bd` configuration
+     * backup. Locked profiles stay usable for VPN connections but their
+     * configuration details are hidden and view/edit/delete/copy/share/export
+     * are blocked.
+     */
+    val locked: Boolean = false,
+    /** Backup security mode that imported this locked profile (if known). */
+    val lockMode: String = "",
+    /** Original encrypted `.bd` file name; the only label shown for locked entries. */
+    val lockFileName: String = ""
 ) {
     val address: String get() = server.trim()
+
+    /** Safe visible label for a locked backup entry (never a server name). */
+    val lockedFileLabel: String
+        get() = lockFileName.trim().substringAfterLast('/').ifBlank { "locked-config.bd" }
+
+    val hasExpiry: Boolean get() = expiresAt > 0L
+
+    val isExpired: Boolean
+        get() = expiresAt > 0L && expiresAt <= System.currentTimeMillis()
+
+    /** Whole days remaining; 0 when expired or when there is no expiry. */
+    fun daysRemaining(now: Long = System.currentTimeMillis()): Long {
+        if (expiresAt <= 0L) return 0L
+        val diff = expiresAt - now
+        if (diff <= 0L) return 0L
+        return ((diff + DAY_MS - 1L) / DAY_MS).coerceAtLeast(1L)
+    }
+
+    /** Whole days since expiry; 0 when not expired or no expiry. */
+    fun daysExpired(now: Long = System.currentTimeMillis()): Long {
+        if (expiresAt <= 0L || expiresAt > now) return 0L
+        return ((now - expiresAt + DAY_MS - 1L) / DAY_MS).coerceAtLeast(1L)
+    }
+
+    /**
+     * True when this profile carries its traffic through a real DNSTT tunnel.
+     * A tunnel needs both the nameserver (tunnel domain) and the server public
+     * key; one without the other is rejected by validation.
+     */
+    val usesDnstt: Boolean
+        get() = dnsDomain.isNotBlank() && publicKey.isNotBlank()
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -100,22 +222,31 @@ data class Profile(
         put("port", port)
         put("uuid", uuid)
         put("password", password)
+        put("vlessEncryption", vlessEncryption)
         put("username", username)
         put("security", security)
         put("sni", sni)
         put("wsPath", wsPath)
         put("wsHost", wsHost)
         put("alterId", alterId)
+        put("vmessSecurity", vmessSecurity)
         put("dnsDomain", dnsDomain)
         put("publicKey", publicKey)
         put("resolverMode", resolverMode.name)
         put("resolver", resolver)
         put("dnsType", dnsType.name)
+        put("hcMode", hcMode)
+        put("mtu", mtu)
         put("expiresAt", expiresAt)
         put("remark", remark)
+        put("locked", locked)
+        put("lockMode", lockMode)
+        put("lockFileName", lockFileName)
     }
 
     companion object {
+        private const val DAY_MS = 24L * 60L * 60L * 1000L
+
         fun fromJson(o: JSONObject): Profile {
             val resolver = o.optString("resolver")
             val modeRaw = o.optString("resolverMode")
@@ -127,20 +258,27 @@ data class Profile(
             port = o.optInt("port", 443),
             uuid = o.optString("uuid"),
             password = o.optString("password"),
+            vlessEncryption = o.optString("vlessEncryption", "none").ifBlank { "none" },
             username = o.optString("username"),
             security = o.optString("security", "tls"),
             sni = o.optString("sni"),
             wsPath = o.optString("wsPath"),
             wsHost = o.optString("wsHost"),
             alterId = o.optInt("alterId", 0),
+            vmessSecurity = o.optString("vmessSecurity", "auto").ifBlank { "auto" },
             dnsDomain = o.optString("dnsDomain"),
             publicKey = o.optString("publicKey"),
             resolverMode = if (modeRaw.isNotBlank()) ResolverMode.of(modeRaw)
                 else if (resolver.isNotBlank()) ResolverMode.MANUAL else ResolverMode.AUTO,
             resolver = resolver,
             dnsType = DnsType.of(o.optString("dnsType")),
+            hcMode = o.optBoolean("hcMode", false),
+            mtu = o.optInt("mtu", 1232).let { if (it in 512..4096) it else 1232 },
             expiresAt = o.optLong("expiresAt", 0L),
-            remark = o.optString("remark")
+            remark = o.optString("remark"),
+            locked = o.optBoolean("locked", false),
+            lockMode = o.optString("lockMode"),
+            lockFileName = o.optString("lockFileName")
         )
         }
     }

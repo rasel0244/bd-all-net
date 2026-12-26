@@ -28,9 +28,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.AlertDialog
@@ -44,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,11 +63,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.bdallnet.vpn.core.SlowDnsProbe
+import com.bdallnet.vpn.data.BackupManager
+import com.bdallnet.vpn.data.BackupSecurityMode
 import com.bdallnet.vpn.data.ProfileRepository
 import com.bdallnet.vpn.model.DnsType
 import com.bdallnet.vpn.model.Profile
@@ -82,18 +89,41 @@ fun ServersScreen(
     activeId: String?,
     onSelect: (Profile) -> Unit,
     importing: Boolean = false,
+    exporting: Boolean = false,
     importNotice: ImportNotice? = null,
     onDismissImportNotice: () -> Unit = {},
-    onImportUri: (Uri) -> Unit = {}
+    onImportUri: (Uri) -> Unit = {},
+    onImportText: (String) -> Unit = {},
+    onExportUri: (Uri, String, BackupSecurityMode, String?) -> Unit = { _, _, _, _ -> }
 ) {
     var editing by remember { mutableStateOf<Profile?>(null) }
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Profile?>(null) }
+    var pasteOpen by remember { mutableStateOf(false) }
+    var exportPasswordOpen by remember { mutableStateOf(false) }
+    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
+    var lockedInfo by remember { mutableStateOf<Profile?>(null) }
+    var blockedEdit by remember { mutableStateOf<Profile?>(null) }
+    var pendingExportMode by remember { mutableStateOf(BackupSecurityMode.PASSWORD_ONLY) }
+    var pendingExportHardwareId by remember { mutableStateOf<String?>(null) }
 
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) onImportUri(uri)
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(BackupManager.MIME_TYPE)
+    ) { uri ->
+        val password = pendingExportPassword
+        val mode = pendingExportMode
+        val hardwareId = pendingExportHardwareId
+        pendingExportPassword = null
+        pendingExportHardwareId = null
+        if (uri != null && password != null) {
+            onExportUri(uri, password, mode, hardwareId)
+        }
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -118,39 +148,43 @@ fun ServersScreen(
         )
         Spacer(Modifier.height(14.dp))
 
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = if (importing) BdColors.TealDeep else BdColors.Teal,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp)
-                .clickable(enabled = !importing) {
-                    onDismissImportNotice()
-                    importLauncher.launch(arrayOf("*/*"))
-                }
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 15.dp, horizontal = 16.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.FolderOpen,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(Modifier.width(9.dp))
-                Text(
-                    text = if (importing) "Importing…" else "Import Config (.vdns)",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
+        ServersActionCard(
+            icon = Icons.Outlined.FolderOpen,
+            title = if (importing) "Importing…" else "Import Config (.bd)",
+            subtitle = "Import servers from a .bd backup file",
+            enabled = !importing && !exporting,
+            backgroundColor = if (importing) BdColors.TealDeep else BdColors.Teal,
+            onClick = {
+                onDismissImportNotice()
+                importLauncher.launch(arrayOf("*/*"))
             }
-        }
+        )
+
+        Spacer(Modifier.height(10.dp))
+        ServersActionCard(
+            icon = Icons.Outlined.FileUpload,
+            title = if (exporting) "Exporting…" else "Export Backup",
+            subtitle = "Save an encrypted backup of your servers",
+            enabled = !importing && !exporting,
+            backgroundColor = BdColors.Teal,
+            onClick = {
+                onDismissImportNotice()
+                exportPasswordOpen = true
+            }
+        )
+
+        Spacer(Modifier.height(10.dp))
+        ServersActionCard(
+            icon = Icons.Outlined.ContentPaste,
+            title = "Paste Link / Account Text",
+            subtitle = "Add servers from a link or account text",
+            enabled = !importing,
+            backgroundColor = BdColors.Teal,
+            onClick = {
+                onDismissImportNotice()
+                pasteOpen = true
+            }
+        )
 
         val notice = importNotice
         if (notice != null) {
@@ -194,7 +228,7 @@ fun ServersScreen(
                     Text("No servers yet", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = BdColors.Ink)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "Tap + to add VLESS, VMess, Trojan, SSH or SlowDNS",
+                        "Tap + to add VLESS, VMess or SlowDNS",
                         fontSize = 13.sp,
                         color = BdColors.InkSoft
                     )
@@ -210,8 +244,13 @@ fun ServersScreen(
                     ServerRow(
                         profile = profile,
                         selected = profile.id == activeId,
-                        onSelect = { onSelect(profile) },
-                        onEdit = { editing = profile },
+                        onSelect = {
+                            onSelect(profile)
+                            if (profile.locked) lockedInfo = profile
+                        },
+                        onEdit = {
+                            if (profile.locked) blockedEdit = profile else editing = profile
+                        },
                         onDelete = { deleting = profile }
                     )
                 }
@@ -241,12 +280,44 @@ fun ServersScreen(
             }
         )
     }
+    if (pasteOpen) {
+        PasteLinkDialog(
+            onDismiss = { pasteOpen = false },
+            onImport = { text ->
+                pasteOpen = false
+                onImportText(text)
+            }
+        )
+    }
+    if (exportPasswordOpen) {
+        ExportConfigDialog(
+            profileCount = profiles.count { !it.locked },
+            onDismiss = { exportPasswordOpen = false },
+            onConfirm = { mode, password, hardwareId, fileName ->
+                exportPasswordOpen = false
+                pendingExportPassword = password
+                pendingExportMode = mode
+                pendingExportHardwareId = hardwareId
+                exportLauncher.launch(fileName)
+            }
+        )
+    }
     val del = deleting
     if (del != null) {
+        val locked = del.locked
         AlertDialog(
             onDismissRequest = { deleting = null },
-            title = { Text("Delete server?") },
-            text = { Text("“${del.name.ifBlank { del.server }}” will be removed from this device.") },
+            title = { Text(if (locked) "Delete locked file?" else "Delete server?") },
+            text = {
+                Text(
+                    if (locked) {
+                        "“${del.lockedFileLabel}” will be removed from this device. " +
+                            "The original .bd file will not be changed."
+                    } else {
+                        "“${del.name.ifBlank { del.server }}” will be removed from this device."
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     ProfileRepository.delete(del.id)
@@ -258,6 +329,162 @@ fun ServersScreen(
             }
         )
     }
+    val info = lockedInfo
+    if (info != null) {
+        LockedServerDetailsDialog(profile = info, onDismiss = { lockedInfo = null })
+    }
+    val editBlocked = blockedEdit
+    if (editBlocked != null) {
+        LockedActionBlockedDialog(
+            title = "Edit Server (Blocked)",
+            badge = "EDIT DISABLED",
+            message = "This server is locked. Editing is not allowed.",
+            onDismiss = { blockedEdit = null }
+        )
+    }
+}
+
+@Composable
+private fun ServersActionCard(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    backgroundColor: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = backgroundColor,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    color = Color.White.copy(alpha = 0.85f),
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Icon(
+                imageVector = Icons.Outlined.ChevronRight,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PasteLinkDialog(
+    onDismiss: () -> Unit,
+    onImport: (String) -> Unit
+) {
+    var text by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = Color(0xFFF3F2F7),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(22.dp)) {
+                Text(
+                    "Paste link or account",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = BdColors.Ink
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Paste a vless://, vmess:// or trojan:// link, or the full account card " +
+                        "(including SlowDNS / Nameserver / Public Key for SlowDNS profiles).",
+                    fontSize = 12.5.sp,
+                    color = BdColors.InkSoft
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        error = null
+                    },
+                    label = { Text("Link or account text") },
+                    minLines = 5,
+                    maxLines = 10,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = fieldColors()
+                )
+                val msg = error
+                if (msg != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(msg, color = BdColors.Danger, fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel", color = BdColors.InkSoft)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = BdColors.Teal,
+                        modifier = Modifier.clickable {
+                            if (text.isBlank()) {
+                                error = "Paste a link or account card first"
+                            } else {
+                                onImport(text)
+                            }
+                        }
+                    ) {
+                        Text(
+                            "Import",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            modifier = Modifier.padding(horizontal = 26.dp, vertical = 11.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -268,6 +495,7 @@ private fun ServerRow(
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val locked = profile.locked
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -281,28 +509,89 @@ private fun ServerRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconBubble(
-                icon = if (profile.protocol.usesSsh) Icons.Outlined.Lock else Icons.Outlined.Dns,
+                icon = if (locked || profile.protocol.usesSsh) Icons.Outlined.Lock else Icons.Outlined.Dns,
                 size = 44,
                 background = if (selected) BdColors.TealChip else BdColors.TealSoft
             )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(
-                    text = profile.name.ifBlank { profile.server },
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = BdColors.Ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "${profile.protocol.label} · ${profile.server}:${profile.port}",
-                    fontSize = 12.5.sp,
-                    color = BdColors.InkSoft,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (locked) {
+                    val expired = profile.isExpired
+                    val days = profile.daysRemaining()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = BdColors.TealSoft
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Lock,
+                                    contentDescription = null,
+                                    tint = BdColors.TealDeep,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    "LOCKED",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = BdColors.TealDeep,
+                                    letterSpacing = 0.4.sp
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = profile.lockedFileLabel,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BdColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(5.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LockedStatusChip(
+                            text = if (expired) "EXPIRED" else "ACTIVE",
+                            background = if (expired) Color(0xFFFFE9D6) else BdColors.TealSoft,
+                            foreground = if (expired) Color(0xFFC75B00) else BdColors.TealDeep
+                        )
+                        LockedStatusChip(
+                            text = when {
+                                !profile.hasExpiry -> "Unlimited"
+                                expired -> "0 days left"
+                                days == 1L -> "1 day left"
+                                else -> "$days days left"
+                            },
+                            background = if (expired) Color(0xFFFFE9D6) else BdColors.TealChip,
+                            foreground = if (expired) Color(0xFFC75B00) else BdColors.TealDeep
+                        )
+                    }
+                } else {
+                    Text(
+                        text = profile.name.ifBlank { profile.server },
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = BdColors.Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "${profile.protocol.label} · ${profile.server}:${profile.port}",
+                        fontSize = 12.5.sp,
+                        color = BdColors.InkSoft,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             if (selected) {
                 Box(
@@ -313,11 +602,379 @@ private fun ServerRow(
                 )
                 Spacer(Modifier.width(10.dp))
             }
-            IconButton(onClick = onEdit) {
-                Icon(Icons.Outlined.Edit, "Edit", tint = BdColors.InkSoft, modifier = Modifier.size(20.dp))
+            if (!locked) {
+                IconButton(onClick = onEdit) {
+                    Icon(Icons.Outlined.Edit, "Edit", tint = BdColors.InkSoft, modifier = Modifier.size(20.dp))
+                }
             }
             IconButton(onClick = onDelete) {
                 Icon(Icons.Outlined.DeleteOutline, "Delete", tint = BdColors.InkSoft, modifier = Modifier.size(21.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun LockedStatusChip(text: String, background: Color, foreground: Color) {
+    Surface(shape = RoundedCornerShape(50), color = background) {
+        Text(
+            text = text,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            color = foreground,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@Composable
+private fun LockedServerDetailsDialog(profile: Profile, onDismiss: () -> Unit) {
+    val expired = profile.isExpired
+    val days = profile.daysRemaining()
+    val daysAgo = profile.daysExpired()
+    val modeLabel = when (profile.lockMode) {
+        "HARDWARE_ID_LOCK" -> "Hardware ID Lock"
+        "PASSWORD_ONLY" -> "Password Lock"
+        else -> null
+    }
+    val expiryText = when {
+        !profile.hasExpiry -> "ACTIVE · Unlimited"
+        expired -> "EXPIRED · 0 days left" +
+            if (daysAgo > 0L) " (expired ${if (daysAgo == 1L) "1 day" else "$daysAgo days"} ago)" else ""
+        days == 1L -> "ACTIVE · 1 day left"
+        else -> "ACTIVE · $days days left"
+    }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = BdColors.Card,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 660.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(72.dp)
+                        .clip(CircleShape)
+                        .background(BdColors.TealSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Outlined.Lock,
+                        contentDescription = null,
+                        tint = BdColors.TealDeep,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "Locked File",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = BdColors.Ink
+                )
+                Spacer(Modifier.height(7.dp))
+                Surface(shape = RoundedCornerShape(50), color = BdColors.Teal) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            "LOCKED FILE",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            letterSpacing = 0.5.sp
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    profile.lockedFileLabel,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = BdColors.Ink,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = BdColors.TealSoft,
+                    border = BorderStroke(1.dp, BdColors.Stroke),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(14.dp)) {
+                        LockedInfoRow("File Name", profile.lockedFileLabel)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Status",
+                                fontSize = 13.sp,
+                                color = BdColors.InkSoft,
+                                modifier = Modifier.weight(1f)
+                            )
+                            LockedStatusChip(
+                                text = "LOCKED",
+                                background = Color.White,
+                                foreground = BdColors.Teal
+                            )
+                        }
+                        LockedInfoRow("Expiry", expiryText)
+                        if (modeLabel != null) {
+                            LockedInfoRow("Lock Type", modeLabel)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFFEAF4FB),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = BdColors.TealDeep,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                "Why can't I view this file?",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = BdColors.Ink
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                "This file is encrypted and locked. Server details are hidden for your security. " +
+                                    "You can't preview, edit, or extract this file. Use the correct password to import and use it.",
+                                fontSize = 12.sp,
+                                color = BdColors.InkSoft,
+                                lineHeight = 17.sp
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFFFDECEA),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = BdColors.Danger,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                "ACCESS DENIED",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = BdColors.Danger
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "Incorrect password or unauthorized access. Server details cannot be viewed.",
+                                fontSize = 12.sp,
+                                color = BdColors.InkSoft,
+                                lineHeight = 17.sp
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = BdColors.Teal,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onDismiss)
+                ) {
+                    Text(
+                        "Close",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 13.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LockedInfoRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            fontSize = 13.sp,
+            color = BdColors.InkSoft,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            value,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = BdColors.TealDeep,
+            textAlign = TextAlign.End
+        )
+    }
+}
+
+@Composable
+private fun LockedActionBlockedDialog(
+    title: String,
+    badge: String,
+    message: String,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(
+            shape = RoundedCornerShape(26.dp),
+            color = BdColors.Card,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(68.dp)
+                        .clip(CircleShape)
+                        .background(BdColors.TealSoft),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Outlined.Lock,
+                        contentDescription = null,
+                        tint = BdColors.TealDeep,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    title,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = BdColors.Ink,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(8.dp))
+                Surface(shape = RoundedCornerShape(50), color = Color(0xFFFDECEA)) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = BdColors.Danger,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            badge,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = BdColors.Danger,
+                            letterSpacing = 0.4.sp
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    message,
+                    fontSize = 13.sp,
+                    color = BdColors.InkSoft,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 18.sp
+                )
+                Spacer(Modifier.height(14.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF1F1F1F),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                "Action blocked.",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Text(
+                                "This profile is protected.",
+                                fontSize = 11.5.sp,
+                                color = Color.White.copy(alpha = 0.8f)
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = BdColors.Teal,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onDismiss)
+                ) {
+                    Text(
+                        "Close",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.5.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                }
             }
         }
     }
@@ -333,6 +990,9 @@ fun ProfileEditorDialog(
     var draft by remember { mutableStateOf(initial ?: Profile()) }
     var error by remember { mutableStateOf<String?>(null) }
     val isNew = initial == null
+    // Every shipped protocol remains creatable and editable: VLESS, VMess,
+    // Trojan, SSH and SlowDNS.
+    val protocolOptions = Protocol.entries.toList()
 
     fun update(block: Profile.() -> Profile) {
         draft = draft.block()
@@ -359,6 +1019,25 @@ fun ProfileEditorDialog(
                 )
                 Spacer(Modifier.height(16.dp))
 
+                val slowDnsApplicable = draft.protocol == Protocol.VLESS ||
+                    draft.protocol == Protocol.VMESS || draft.protocol == Protocol.SLOWDNS
+                if (slowDnsApplicable) {
+                    SectionHeader("SlowDNS")
+                    SlowDnsTypeRow(draft.dnsType, draft.hcMode)
+                    Spacer(Modifier.height(10.dp))
+                    SlowDnsSettingsFields(draft, ::update)
+                    if (draft.protocol.usesXray) {
+                        Text(
+                            "Leave Nameserver and Public Key empty to connect directly without SlowDNS.",
+                            fontSize = 12.sp,
+                            color = BdColors.InkSoft,
+                            modifier = Modifier.padding(start = 4.dp, bottom = 10.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+
+                SectionHeader("Server protocol")
                 var protocolMenu by remember { mutableStateOf(false) }
                 ExposedDropdownMenuBox(expanded = protocolMenu, onExpandedChange = { protocolMenu = it }) {
                     OutlinedTextField(
@@ -376,14 +1055,14 @@ fun ProfileEditorDialog(
                         expanded = protocolMenu,
                         onDismissRequest = { protocolMenu = false }
                     ) {
-                        Protocol.entries.forEach { protocol ->
+                        protocolOptions.forEach { protocol ->
                             DropdownMenuItem(
                                 text = { Text(protocol.label) },
                                 onClick = {
                                     draft = draft.copy(
                                         protocol = protocol,
                                         port = protocol.defaultPort,
-                                        security = if (protocol.usesSsh) "none" else draft.security
+                                        security = if (protocol.usesSsh) "none" else "tls"
                                     )
                                     protocolMenu = false
                                 }
@@ -394,7 +1073,11 @@ fun ProfileEditorDialog(
                 Spacer(Modifier.height(10.dp))
 
                 Field("Profile name", draft.name) { update { copy(name = it) } }
-                Field("Server address", draft.server, KeyboardType.Uri) { update { copy(server = it.trim()) } }
+                Field(
+                    if (draft.protocol == Protocol.SLOWDNS) "Server IP / host" else "Server address",
+                    draft.server,
+                    KeyboardType.Uri
+                ) { update { copy(server = it.trim()) } }
                 Field("Port", draft.port.toString(), KeyboardType.Number) {
                     update { copy(port = it.filter { c -> c.isDigit() }.toIntOrNull() ?: port) }
                 }
@@ -402,10 +1085,16 @@ fun ProfileEditorDialog(
                 when (draft.protocol) {
                     Protocol.VLESS, Protocol.VMESS -> {
                         Field("UUID", draft.uuid) { update { copy(uuid = it.trim()) } }
+                        if (draft.protocol == Protocol.VLESS) {
+                            Field("VLESS encryption (none or mlkem…)", draft.vlessEncryption) {
+                                update { copy(vlessEncryption = it.trim().ifBlank { "none" }) }
+                            }
+                        }
                         if (draft.protocol == Protocol.VMESS) {
                             Field("Alter ID", draft.alterId.toString(), KeyboardType.Number) {
                                 update { copy(alterId = it.toIntOrNull() ?: 0) }
                             }
+                            VmessSecurityField(draft, ::update)
                         }
                         TransportFields(draft) { block -> update(block) }
                     }
@@ -418,11 +1107,12 @@ fun ProfileEditorDialog(
                         Field("Password", draft.password) { update { copy(password = it) } }
                     }
                     Protocol.SLOWDNS -> {
-                        Field("SSH username", draft.username) { update { copy(username = it.trim()) } }
-                        Field("SSH password", draft.password) { update { copy(password = it) } }
-                        Field("Tunnel domain (dnstt)", draft.dnsDomain) { update { copy(dnsDomain = it.trim()) } }
-                        Field("Server public key (64 hex)", draft.publicKey) { update { copy(publicKey = it.trim()) } }
-                        SlowDnsSettingsFields(draft, ::update)
+                        Field("SSH username", draft.username) {
+                            update { copy(username = it.trim()) }
+                        }
+                        Field("SSH password", draft.password) {
+                            update { copy(password = it) }
+                        }
                     }
                 }
 
@@ -459,7 +1149,8 @@ fun ProfileEditorDialog(
                                     draft.copy(
                                         name = draft.name.ifBlank { draft.server },
                                         sni = draft.sni.ifBlank { draft.server },
-                                        wsHost = draft.wsHost.ifBlank { draft.server }
+                                        wsHost = draft.wsHost.ifBlank { draft.server },
+                                        vlessEncryption = draft.vlessEncryption.trim().ifBlank { "none" }
                                     )
                                 )
                             }
@@ -511,6 +1202,87 @@ private fun TransportFields(draft: Profile, update: (Profile.() -> Profile) -> U
     Field("SNI / server name (optional)", draft.sni) { update { copy(sni = it.trim()) } }
     Field("WebSocket path (optional)", draft.wsPath) { update { copy(wsPath = it.trim()) } }
     Field("WebSocket Host (optional)", draft.wsHost) { update { copy(wsHost = it.trim()) } }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VmessSecurityField(
+    draft: Profile,
+    update: (Profile.() -> Profile) -> Unit
+) {
+    var menu by remember { mutableStateOf(false) }
+    val options = listOf(
+        "auto" to "Auto",
+        "aes-128-gcm" to "AES-128-GCM",
+        "chacha20-poly1305" to "ChaCha20-Poly1305",
+        "none" to "None",
+        "zero" to "Zero"
+    )
+    val current = options.firstOrNull { it.first == draft.vmessSecurity.trim().lowercase() }?.second ?: "Auto"
+    ExposedDropdownMenuBox(expanded = menu, onExpandedChange = { menu = it }) {
+        OutlinedTextField(
+            value = current,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text("VMess security") },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = menu) },
+            modifier = Modifier
+                .menuAnchor()
+                .fillMaxWidth(),
+            colors = fieldColors()
+        )
+        ExposedDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            options.forEach { (value, label) ->
+                DropdownMenuItem(
+                    text = { Text(label) },
+                    onClick = {
+                        update { copy(vmessSecurity = value) }
+                        menu = false
+                    }
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(
+        text = title.uppercase(),
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        color = BdColors.Teal,
+        letterSpacing = 1.2.sp
+    )
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun SlowDnsTypeRow(dnsType: DnsType, hcMode: Boolean) {
+    OutlinedTextField(
+        value = dnsType.label,
+        onValueChange = {},
+        readOnly = true,
+        label = { Text("Type") },
+        supportingText = {
+            Text(
+                if (hcMode) {
+                    "Passed to the separate HTTP Custom HC client -type over UDP/53. " +
+                        "Supported: ${DnsType.HC_CHOICES}. TXT=16, NULL=10, FT=DNSKEY (48), " +
+                        "RX=HTTPS (65), VX=SVCB (64); AUTO probes these with real HC tunnels."
+                } else {
+                    "Passed to dnstt-client -type over UDP/53. Supported: " +
+                        "${DnsType.SUPPORTED_CHOICES}. RX maps to HTTPS (QTYPE 65), " +
+                        "VX maps to SVCB (QTYPE 64); FT/ST need the separate HTTP Custom " +
+                        "HC client and are disabled for standard SlowDNS."
+                },
+                fontSize = 12.sp
+            )
+        },
+        modifier = Modifier.fillMaxWidth(),
+        colors = fieldColors()
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -570,10 +1342,55 @@ private fun SlowDnsSettingsFields(
         )
     }
 
+    Field("Nameserver (SlowDNS tunnel domain)", draft.dnsDomain, KeyboardType.Uri) {
+        update { copy(dnsDomain = it.trim()) }
+    }
+    Field("Public Key (64 hex characters)", draft.publicKey) {
+        update { copy(publicKey = it.trim().replace(":", "").replace(" ", "")) }
+    }
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("HTTP Custom HC mode", fontSize = 14.sp, color = BdColors.Ink)
+            Text(
+                "Use the separate HC client with proprietary HC release authentication " +
+                    "and HC record encodings (TXT/NULL/FT/RX/VX). Leave off for standard SlowDNS.",
+                fontSize = 12.sp,
+                color = BdColors.InkSoft
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(
+            checked = draft.hcMode,
+            onCheckedChange = { checked ->
+                update {
+                    copy(
+                        hcMode = checked,
+                        dnsType = if (checked && !dnsType.hcSupported) DnsType.AUTO else dnsType
+                    )
+                }
+            }
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+    if (draft.hcMode) {
+        Field("MTU (DNS/EDNS, default 1232)", draft.mtu.toString(), KeyboardType.Number) { value ->
+            val parsed = value.filter { it.isDigit() }.toIntOrNull()
+            update { copy(mtu = parsed?.coerceIn(512, 4096) ?: mtu) }
+        }
+    }
+
     var typeMenu by remember { mutableStateOf(false) }
+    val currentTypeSupported = if (draft.hcMode) draft.dnsType.hcSupported else draft.dnsType.supported
     ExposedDropdownMenuBox(expanded = typeMenu, onExpandedChange = { typeMenu = it }) {
         OutlinedTextField(
-            value = draft.dnsType.label,
+            value = if (currentTypeSupported) draft.dnsType.label
+                else "${draft.dnsType.label} (unsupported)",
             onValueChange = {},
             readOnly = true,
             label = { Text("DNS Type") },
@@ -584,19 +1401,38 @@ private fun SlowDnsSettingsFields(
             colors = fieldColors()
         )
         ExposedDropdownMenu(expanded = typeMenu, onDismissRequest = { typeMenu = false }) {
-            DnsType.entries.forEach { type ->
+            DnsType.menuEntries.forEach { type ->
+                val enabled = if (draft.hcMode) type.hcSupported else type.supported
+                if (!draft.hcMode && type == DnsType.FT) return@forEach
                 DropdownMenuItem(
+                    enabled = enabled,
                     text = {
                         Column {
-                            Text(type.label)
+                            Text(
+                                if (enabled) type.label else "${type.label} — disabled",
+                                color = if (enabled) BdColors.Ink else BdColors.InkSoft
+                            )
                             Text(
                                 when {
-                                    type == DnsType.AUTO -> "Detect from the real tunnel probe"
-                                    type.supported -> "Supported by the bundled dnstt core"
-                                    else -> "Real DNS probe; not tunneled by bundled dnstt"
+                                    type == DnsType.AUTO ->
+                                        "Probe supported types with real HC/standard tunnels and use the first that works"
+                                    type == DnsType.FT ->
+                                        "HTTP Custom FT: DNSKEY wire layout, QTYPE 48 (HC client only)"
+                                    type == DnsType.SVCB ->
+                                        "1FTunnel '1F' / SVCB record type (QTYPE 64)"
+                                    type == DnsType.VX ->
+                                        "HTTP Custom VX: SVCB wire layout, QTYPE 64 (HC client)"
+                                    type == DnsType.RX ->
+                                        "HTTP Custom RX: HTTPS wire layout, QTYPE 65"
+                                    enabled && draft.hcMode ->
+                                        "Supported by the separate HTTP Custom HC client"
+                                    enabled ->
+                                        "Supported by the bundled standard dnstt-client"
+                                    else ->
+                                        "Not supported for this mode"
                                 },
                                 fontSize = 12.sp,
-                                color = BdColors.InkSoft
+                                color = if (enabled) BdColors.InkSoft else BdColors.Danger
                             )
                         }
                     },
@@ -607,6 +1443,20 @@ private fun SlowDnsSettingsFields(
                 )
             }
         }
+    }
+    if (!currentTypeSupported) {
+        Text(
+            if (draft.hcMode) {
+                "This saved DNS type is not supported by the HTTP Custom HC client. " +
+                    "Choose ${DnsType.HC_CHOICES}."
+            } else {
+                "This saved DNS type is not supported by the bundled dnstt-client. " +
+                    "Choose ${DnsType.SUPPORTED_CHOICES}."
+            },
+            fontSize = 12.sp,
+            color = BdColors.Danger,
+            modifier = Modifier.padding(start = 4.dp, top = 6.dp)
+        )
     }
     Spacer(Modifier.height(12.dp))
 
@@ -632,8 +1482,17 @@ private fun SlowDnsSettingsFields(
                         }
                         testing = false
                         probeStatus = result.fold(
-                            onSuccess = {
-                                "Resolver: ${it.resolver} · Type: ${it.dnsType.label} · ${it.latencyMs} ms"
+                            onSuccess = { r ->
+                                buildString {
+                                    append("Resolver: ${r.resolver} · ${r.resolverSource.label} · DNS probe ${r.latencyMs} ms (${r.detail})")
+                                    append("\nDNS type: ${r.dnsType.label} · tunnel ${r.typeLatencyMs} ms")
+                                    if (r.typeDetail.isNotBlank()) append(" (${r.typeDetail})")
+                                    if (r.failures.isNotEmpty()) {
+                                        append("\nFailures: ")
+                                        append(r.failures.take(6).joinToString("; "))
+                                        if (r.failures.size > 6) append("; … +${r.failures.size - 6} more")
+                                    }
+                                }
                             },
                             onFailure = { it.message ?: it.javaClass.simpleName }
                         )
@@ -659,7 +1518,7 @@ private fun SlowDnsSettingsFields(
         Text(
             status,
             fontSize = 12.sp,
-            color = if (status.startsWith("Resolver:") || status == "Checking resolver and DNS type…") {
+            color = if (status.startsWith("Resolver:") || status.startsWith("Checking resolver")) {
                 BdColors.TealDeep
             } else {
                 BdColors.Danger
@@ -703,22 +1562,88 @@ private fun fieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedContainerColor = Color.White
 )
 
+private val HEX64 = Regex("^[0-9a-fA-F]{64}$")
+
+/** Mirrors Xray's parseVLESSEncryption so bad keys fail before connect. */
+private fun vlessEncryptionReason(raw: String): String? {
+    val value = raw.trim()
+    if (value.equals("none", ignoreCase = true)) return null
+    val parts = value.split('.')
+    if (parts.size < 4 || parts[0] != "mlkem768x25519plus") {
+        return "Unsupported VLESS encryption value (expected none or mlkem768x25519plus.<mode>.<rtt>.<key>)"
+    }
+    if (parts[1] !in setOf("native", "xorpub", "random")) {
+        return "Unsupported VLESS encryption mode '${parts[1]}'"
+    }
+    if (parts[2] !in setOf("0rtt", "1rtt")) {
+        return "Unsupported VLESS encryption rtt '${parts[2]}'"
+    }
+    for (segment in parts.drop(3)) {
+        if (segment.length < 20) continue // padding/seed segment
+        val bytes = try {
+            android.util.Base64.decode(segment, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING)
+        } catch (_: Throwable) {
+            return "Invalid VLESS encryption key segment (not base64url)"
+        }
+        if (bytes.size != 32 && bytes.size != 1184) {
+            return "Invalid VLESS encryption key segment (decoded ${bytes.size} bytes; expected 32)"
+        }
+    }
+    return null
+}
+
 private fun validate(profile: Profile): String? {
     if (profile.server.isBlank()) return "Server address is required"
     if (profile.port !in 1..65535) return "Port must be 1-65535"
+
+    val hasNameserver = profile.dnsDomain.isNotBlank()
+    val hasPublicKey = profile.publicKey.isNotBlank()
+    if (hasNameserver != hasPublicKey) {
+        return "Nameserver and Public Key must both be set, or both left empty"
+    }
+    if (hasPublicKey && !HEX64.matches(profile.publicKey.trim())) {
+        return "Public Key must be exactly 64 hexadecimal characters"
+    }
+    val typeSupported = if (profile.hcMode) profile.dnsType.hcSupported else profile.dnsType.supported
+    if ((hasNameserver || profile.protocol == Protocol.SLOWDNS) &&
+        profile.dnsType != DnsType.AUTO && !typeSupported
+    ) {
+        return if (profile.hcMode) {
+            "DNS type ${profile.dnsType.label} is not supported by the HTTP Custom HC " +
+                "client. Choose ${DnsType.HC_CHOICES}."
+        } else {
+            "DNS type ${profile.dnsType.label} is not supported by the bundled " +
+                "dnstt-client. Choose ${DnsType.SUPPORTED_CHOICES}."
+        }
+    }
+    if (profile.resolverMode == ResolverMode.MANUAL && profile.resolver.isBlank() &&
+        (hasNameserver || profile.protocol == Protocol.SLOWDNS)
+    ) {
+        return "Manual DNS resolver address is required"
+    }
+
     return when (profile.protocol) {
-        Protocol.VLESS, Protocol.VMESS ->
-            if (profile.uuid.isBlank()) "UUID is required for ${profile.protocol.label}" else null
+        Protocol.VLESS -> {
+            val enc = profile.vlessEncryption.trim().ifBlank { "none" }
+            when {
+                profile.uuid.isBlank() -> "UUID is required for VLESS"
+                profile.security.equals("none", ignoreCase = true) &&
+                    enc.equals("none", ignoreCase = true) ->
+                    "VLESS without TLS needs the server's ML-KEM encryption key (security=mlkem768x25519plus…)"
+                else -> vlessEncryptionReason(enc)
+            }
+        }
+        Protocol.VMESS ->
+            if (profile.uuid.isBlank()) "UUID is required for VMess" else null
         Protocol.TROJAN ->
             if (profile.password.isBlank()) "Password is required for Trojan" else null
         Protocol.SSH ->
             if (profile.username.isBlank() || profile.password.isBlank()) "SSH username and password are required" else null
         Protocol.SLOWDNS -> when {
-            profile.username.isBlank() || profile.password.isBlank() -> "SSH credentials are required"
-            profile.dnsDomain.isBlank() -> "Tunnel domain is required"
-            profile.publicKey.isBlank() -> "Server public key is required"
-            profile.resolverMode == ResolverMode.MANUAL && profile.resolver.isBlank() ->
-                "Manual DNS resolver address is required"
+            !hasNameserver -> "Nameserver is required for the SlowDNS tunnel"
+            !hasPublicKey -> "Server public key is required for the SlowDNS tunnel"
+            profile.username.isBlank() || profile.password.isBlank() ->
+                "SSH username and password are required for SlowDNS"
             else -> null
         }
     }

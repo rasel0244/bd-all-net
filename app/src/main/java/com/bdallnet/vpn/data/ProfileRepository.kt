@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 /**
  * Persisted profile list + the active profile selection.
@@ -67,22 +68,39 @@ object ProfileRepository {
         prefs.edit().putString(KEY_ACTIVE, id).apply()
     }
 
-    fun upsert(profile: Profile) {
+    /**
+     * Insert or update a profile. Existing locked profiles are immutable and
+     * are never overwritten; returns false when the write was blocked.
+     */
+    fun upsert(profile: Profile): Boolean {
         load()
         val list = _profiles.value.toMutableList()
         val idx = list.indexOfFirst { it.id == profile.id }
-        if (idx >= 0) list[idx] = profile else list.add(profile)
+        if (idx >= 0) {
+            if (list[idx].locked) return false
+            list[idx] = profile
+        } else {
+            list.add(profile)
+        }
         _profiles.value = list
         if (_activeId.value == null) setActive(profile.id)
         persist(list)
+        return true
     }
 
-    fun delete(id: String) {
+    /**
+     * Delete the selected profile by id, whether unlocked or locked. Deleting
+     * a locked entry only removes that stored entry; it never unlocks,
+     * decrypts or modifies the original `.bd` file.
+     */
+    fun delete(id: String): Boolean {
         load()
+        val target = _profiles.value.firstOrNull { it.id == id } ?: return false
         val list = _profiles.value.filterNot { it.id == id }
         _profiles.value = list
         if (_activeId.value == id) setActive(list.firstOrNull()?.id)
         persist(list)
+        return true
     }
 
     /**
@@ -102,22 +120,60 @@ object ProfileRepository {
         return outcome
     }
 
+    /**
+     * Append locked profiles imported from an encrypted `.bd` backup.
+     *
+     * Every import always creates separate new entries with fresh unique IDs;
+     * importing the same `.bd` file multiple times never deduplicates, matches
+     * or overwrites any existing profile (unlocked or locked). Every entry
+     * keeps its decrypted profile data for internal VPN use plus full locked
+     * protection: lock flag, lock mode, original `.bd` file name and expiry.
+     */
+    fun importLockedProfiles(parsed: List<Profile>): VdnsImportOutcome {
+        load()
+        if (parsed.isEmpty()) return VdnsImportOutcome(added = emptyList(), duplicates = emptyList())
+        val knownIds = _profiles.value.mapTo(mutableSetOf()) { it.id }
+        val added = parsed.map { profile ->
+            var newId = UUID.randomUUID().toString()
+            while (!knownIds.add(newId)) {
+                newId = UUID.randomUUID().toString()
+            }
+            profile.copy(id = newId, locked = true)
+        }
+        val list = _profiles.value + added
+        _profiles.value = list
+        if (_activeId.value == null) setActive(added.first().id)
+        persist(list)
+        return VdnsImportOutcome(added = added, duplicates = emptyList())
+    }
+
     private fun persist(list: List<Profile>) {
         val arr = JSONArray()
         list.forEach { arr.put(it.toJson()) }
         prefs.edit().putString(KEY_LIST, arr.toString()).apply()
     }
 
-    /** Export the list as a JSON document (used by backup / sharing). */
+    /**
+     * Export unlocked profiles as a JSON document (used by encrypted .bd
+     * backup). Locked profiles are never included and cannot be exported.
+     */
     fun exportJson(): String {
         load()
+        val unlocked = _profiles.value.filterNot { it.locked }
         val root = JSONObject()
         root.put("app", "BD All Net")
         root.put("version", 1)
         val arr = JSONArray()
-        _profiles.value.forEach { arr.put(it.toJson()) }
+        unlocked.forEach { arr.put(it.toJson()) }
         root.put("profiles", arr)
-        root.put("activeId", _activeId.value ?: "")
+        val exportedActiveId = _activeId.value?.takeIf { id -> unlocked.any { it.id == id } }
+        root.put("activeId", exportedActiveId ?: "")
         return root.toString(2)
+    }
+
+    /** Number of profiles that are allowed to be exported. */
+    fun exportableCount(): Int {
+        load()
+        return _profiles.value.count { !it.locked }
     }
 }

@@ -62,7 +62,7 @@ object UpdateManager {
         Thread({
             fun status(message: String) = onMain { onStatus(message) }
             try {
-                status("Checking…")
+                status("Checking for updates…")
                 val manifestUrl = BuildConfig.UPDATE_MANIFEST_URL.trim()
                 if (manifestUrl.isBlank()) {
                     status("No update channel is configured in this build.")
@@ -70,7 +70,7 @@ object UpdateManager {
                 }
                 val info = fetchManifest(manifestUrl)
                 if (info.versionCode <= BuildConfig.VERSION_CODE) {
-                    status("You are on the latest version (${BuildConfig.VERSION_NAME}).")
+                    status("No update available. You are on the latest version (${BuildConfig.VERSION_NAME}, build ${BuildConfig.VERSION_CODE}).")
                     return@Thread
                 }
                 val dir = File(appContext.cacheDir, "updates").apply { mkdirs() }
@@ -80,10 +80,10 @@ object UpdateManager {
                     target.length() == info.size &&
                     sha256(target).equals(info.sha256, ignoreCase = true)
                 val apk = if (cached) {
-                    status("Using verified download of v${info.versionName}…")
+                    status("Update v${info.versionName} (build ${info.versionCode}) is already downloaded; verifying…")
                     target
                 } else {
-                    status("Downloading v${info.versionName}… 0%")
+                    status("Update available: v${info.versionName} (build ${info.versionCode}). Downloading… 0%")
                     val temp = File(dir, target.name + ".part")
                     runCatching { temp.delete() }
                     try {
@@ -105,7 +105,9 @@ object UpdateManager {
                     }
                     target
                 }
+                status("Verifying update v${info.versionName} (size, SHA-256, package and signing certificate)…")
                 validateApk(appContext, apk, info)
+                status("Update v${info.versionName} verified. Opening installer…")
                 onMain { onReady(apk, info) }
             } catch (t: Throwable) {
                 val message = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
@@ -132,15 +134,15 @@ object UpdateManager {
                 )
             }.isSuccess
             return if (opened) {
-                "Allow install from this app, then tap Check for Updates again."
+                "Update v${versionName.ifBlank { BuildConfig.VERSION_NAME }} is verified and ready. Allow \"install unknown apps\" for BD All Net, then tap Check for Updates again."
             } else {
-                "Allow install from unknown sources in Settings, then tap Check for Updates again."
+                "Update v${versionName.ifBlank { BuildConfig.VERSION_NAME }} is verified and ready. Allow \"install unknown apps\" for BD All Net in Settings, then tap Check for Updates again."
             }
         }
         val uri = try {
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apk)
         } catch (t: Throwable) {
-            return "Could not share update file: ${t.message ?: t.javaClass.simpleName}"
+            return "Update v${versionName.ifBlank { BuildConfig.VERSION_NAME }} verified, but could not share the file: ${t.message ?: t.javaClass.simpleName}"
         }
         for (pkg in listOf("com.android.packageinstaller", "com.google.android.packageinstaller")) {
             runCatching {
@@ -152,9 +154,9 @@ object UpdateManager {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         return try {
             context.startActivity(intent)
-            "Opening installer for v${versionName.ifBlank { BuildConfig.VERSION_NAME }} update…"
+            "Update v${versionName.ifBlank { BuildConfig.VERSION_NAME }} downloaded and verified. Opening Android installer…"
         } catch (t: Throwable) {
-            "Could not open installer: ${t.message ?: t.javaClass.simpleName}"
+            "Update v${versionName.ifBlank { BuildConfig.VERSION_NAME }} verified, but the Android installer could not be opened: ${t.message ?: t.javaClass.simpleName}"
         }
     }
 

@@ -18,6 +18,13 @@ object NativeCores {
 
     fun dnsttPath(context: Context): String? = resolve(context, "libdnstt.so")
 
+    /**
+     * Separate ARM64 HTTP Custom SlowDNS HC client. It implements the
+     * proprietary HC release authentication and HC record-type encodings
+     * without redistributing or replacing the standard dnstt binary.
+     */
+    fun hcSlowDnsPath(context: Context): String? = resolve(context, "libhcslowdns.so")
+
     private fun resolve(context: Context, name: String): String? {
         val dir = context.applicationInfo.nativeLibraryDir ?: return null
         val file = File(dir, name)
@@ -35,13 +42,16 @@ internal class ProcessTail(
     private val onLine: (String) -> Unit
 ) {
     private val lines = Collections.synchronizedList(ArrayList<String>())
+    @Volatile private var thread: Thread? = null
+    @Volatile private var stopped = false
 
     fun start() {
+        if (stopped) return
         val t = Thread {
             runCatching {
                 BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                     var line = reader.readLine()
-                    while (line != null) {
+                    while (line != null && !stopped) {
                         synchronized(lines) {
                             lines.add(line)
                             while (lines.size > 120) lines.removeAt(0)
@@ -54,7 +64,15 @@ internal class ProcessTail(
         }
         t.isDaemon = true
         t.name = "proc-$tag"
-        t.start()
+        thread = t
+        if (!stopped) t.start()
+    }
+
+    fun stop() {
+        stopped = true
+        runCatching { process.inputStream.close() }
+        runCatching { thread?.interrupt() }
+        thread = null
     }
 
     fun tail(count: Int = 6): String = synchronized(lines) {
@@ -68,11 +86,13 @@ internal fun waitForTcpPort(port: Int, timeoutMs: Long, alive: () -> Boolean): B
         if (!alive()) return false
         try {
             java.net.Socket().use { s ->
-                s.connect(java.net.InetSocketAddress("127.0.0.1", port), 400)
+                s.connect(java.net.InetSocketAddress("127.0.0.1", port), 200)
                 return true
             }
         } catch (_: Throwable) {
-            Thread.sleep(150)
+            // Poll a ready loopback listener promptly instead of waiting 150 ms
+            // between checks; this shaves setup time without changing cores.
+            Thread.sleep(60)
         }
     }
     return false

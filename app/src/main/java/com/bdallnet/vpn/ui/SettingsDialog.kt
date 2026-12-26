@@ -195,14 +195,18 @@ fun SettingsDialog(onClose: () -> Unit) {
                         .clickable(enabled = !checking) {
                             if (!checking) {
                                 checking = true
-                                updateState = "Checking…"
+                                updateState = "Checking for updates…"
                                 UpdateManager.checkAndDownload(
                                     context,
                                     onStatus = { result ->
                                         updateState = result
-                                        if (!result.startsWith("Checking") &&
-                                            !result.startsWith("Downloading")
-                                        ) {
+                                        val busy = result.startsWith("Checking") ||
+                                            result.startsWith("Update available") ||
+                                            result.startsWith("Downloading") ||
+                                            result.startsWith("Verifying") ||
+                                            result.startsWith("Update v") &&
+                                                (result.contains("already downloaded") || result.contains("verified. Opening"))
+                                        if (!busy) {
                                             checking = false
                                         }
                                     },
@@ -227,7 +231,7 @@ fun SettingsDialog(onClose: () -> Unit) {
                         )
                         Spacer(Modifier.width(9.dp))
                         Text(
-                            if (checking) "Checking…" else "Check for Updates",
+                            if (checking) "Please wait…" else "Check for Updates",
                             color = BdColors.Teal,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold

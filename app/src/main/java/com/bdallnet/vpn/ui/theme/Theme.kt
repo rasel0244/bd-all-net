@@ -13,20 +13,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/** BD All Net premium white + teal palette. */
 object BdColors {
-    val Teal = Color(0xFF0E6E6E)
-    val TealDeep = Color(0xFF0A5959)
-    val TealSoft = Color(0xFFE3F2F0)
-    val TealChip = Color(0xFFD8EEEA)
-    val Page = Color(0xFFF4F3F7)
+    val Teal = Color(0xFF0D7373)
+    val TealDeep = Color(0xFF07585B)
+    val TealBright = Color(0xFF119A98)
+    val TealSoft = Color(0xFFE7F5F4)
+    val TealChip = Color(0xFFDDF1EF)
+    val Page = Color(0xFFF7FBFC)
     val Card = Color(0xFFFFFFFF)
-    val Stroke = Color(0xFFD7DDE8)
-    val Ink = Color(0xFF0C1A28)
-    val InkSoft = Color(0xFF4B5563)
-    val Muted = Color(0xFF7B8794)
-    val NavPill = Color(0xFFDCEBE9)
-    val Danger = Color(0xFFB4342A)
-    val Divider = Color(0xFFE3E7EE)
+    val Stroke = Color(0xFFE3EEF0)
+    val Ink = Color(0xFF102F36)
+    val InkSoft = Color(0xFF587279)
+    val Muted = Color(0xFF8BA2A7)
+    val NavPill = Color(0xFFDFF2F0)
+    val NavBg = Color(0xFFFFFFFF)
+    val Danger = Color(0xFFC0392B)
+    val Divider = Color(0xFFE8F0F2)
+    val SoftPanel = Color(0xFFF2F9F9)
+    val Warning = Color(0xFFD99A13)
 }
 
 private val BdColorScheme = lightColorScheme(
@@ -56,7 +61,8 @@ private val BdTypography = Typography(
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
-        fontSize = 22.sp
+        fontSize = 22.sp,
+        letterSpacing = (-0.2).sp
     ),
     titleMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -95,7 +101,7 @@ private val BdShapes = Shapes(
     extraSmall = RoundedCornerShape(8.dp),
     small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(18.dp),
-    large = RoundedCornerShape(26.dp),
+    large = RoundedCornerShape(24.dp),
     extraLarge = RoundedCornerShape(32.dp)
 )
 

@@ -1,14 +1,33 @@
 package com.bdallnet.vpn.ui
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -19,18 +38,33 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.bdallnet.vpn.data.BackupException
+import com.bdallnet.vpn.data.BackupManager
+import com.bdallnet.vpn.data.BackupSecurityMode
+import com.bdallnet.vpn.data.LinkImporter
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.data.ProfileRepository
+import com.bdallnet.vpn.data.UsageRepository
 import com.bdallnet.vpn.data.VdnsImportOutcome
 import com.bdallnet.vpn.data.VdnsImporter
 import com.bdallnet.vpn.model.Profile
 import com.bdallnet.vpn.ui.theme.BdColors
+import com.bdallnet.vpn.util.HardwareId
 import com.bdallnet.vpn.vpn.BdVpnService
 import com.bdallnet.vpn.vpn.VpnPhase
 import com.bdallnet.vpn.vpn.VpnStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -46,10 +80,29 @@ fun AppRoot(
     val profiles by ProfileRepository.profiles.collectAsState()
     val activeId by ProfileRepository.activeId.collectAsState()
     val phase by VpnStatus.phase.collectAsState()
+    var previousPhase by remember { mutableStateOf(phase) }
+    var showConnectedPopup by remember { mutableStateOf(false) }
+    LaunchedEffect(phase) {
+        if (phase == VpnPhase.CONNECTED && previousPhase != VpnPhase.CONNECTED) {
+            showConnectedPopup = true
+        } else if (phase != VpnPhase.CONNECTED) {
+            showConnectedPopup = false
+        }
+        previousPhase = phase
+    }
+    LaunchedEffect(showConnectedPopup) {
+        if (showConnectedPopup) {
+            delay(2000)
+            showConnectedPopup = false
+        }
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var importing by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
     var importNotice by remember { mutableStateOf<ImportNotice?>(null) }
+    var pendingBackupImportUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingBackupImportName by remember { mutableStateOf("backup.bd") }
     val importMutex = remember { Mutex() }
 
     fun importVdns(uri: Uri) {
@@ -69,13 +122,155 @@ fun AppRoot(
         }
     }
 
+    fun routeImportUri(uri: Uri) {
+        importNotice = null
+        val name = BackupManager.displayName(context, uri)
+        if (BackupManager.isBackupFileName(name)) {
+            pendingBackupImportName = name
+            pendingBackupImportUri = uri
+        } else {
+            importVdns(uri)
+        }
+    }
+
+    fun importBackup(uri: Uri, password: String) {
+        importNotice = null
+        importing = true
+        scope.launch {
+            val result = importMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val backupFileName = BackupManager.displayName(context, uri)
+                            .substringAfterLast('/')
+                            .ifBlank { "backup.bd" }
+                        val bytes = BackupManager.readBytes(context, uri)
+                        val backup = BackupManager.decrypt(bytes, password, HardwareId.raw(context))
+                        if (backup.profiles.isEmpty()) {
+                            throw BackupException("This backup does not contain any server profiles.")
+                        }
+                        val prepared = backup.profiles.map { profile ->
+                            profile.copy(
+                                locked = true,
+                                lockMode = backup.mode.name,
+                                lockFileName = backupFileName
+                            )
+                        }
+                        val outcome = ProfileRepository.importLockedProfiles(prepared)
+                        val backupActive = backup.activeId
+                        if (ProfileRepository.activeId.value == null &&
+                            backupActive != null &&
+                            ProfileRepository.profiles.value.any { it.id == backupActive }
+                        ) {
+                            ProfileRepository.setActive(backupActive)
+                        }
+                        backup.profiles.size to outcome
+                    }
+                }
+            }
+            importing = false
+            importNotice = backupImportNotice(result)
+        }
+    }
+
+    fun exportBackup(
+        uri: Uri,
+        password: String,
+        mode: BackupSecurityMode,
+        hardwareId: String?
+    ) {
+        importNotice = null
+        exporting = true
+        scope.launch {
+            val result = importMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val all = ProfileRepository.profiles.value
+                        val exportable = all.count { !it.locked }
+                        if (exportable == 0) {
+                            throw BackupException(
+                                "No unlocked server profiles to export. Locked configs cannot be exported."
+                            )
+                        }
+                        val lockedExcluded = all.size - exportable
+                        val plain = ProfileRepository.exportJson()
+                        val encrypted = BackupManager.encrypt(plain, password, mode, hardwareId)
+                        BackupManager.writeBytes(context, uri, encrypted)
+                        BackupExportOutcome(
+                            bytes = encrypted.size,
+                            mode = mode,
+                            exported = exportable,
+                            lockedExcluded = lockedExcluded
+                        )
+                    }
+                }
+            }
+            exporting = false
+            importNotice = result.fold(
+                onSuccess = { outcome ->
+                    val kb = (outcome.bytes + 1023) / 1024
+                    val modeNote = if (outcome.mode == BackupSecurityMode.HARDWARE_ID_LOCK) {
+                        "Hardware ID Lock (only this device can import it)"
+                    } else {
+                        "Password Only Lock (importable on any Android phone)"
+                    }
+                    val skippedLocked = if (outcome.lockedExcluded > 0) {
+                        " ${outcome.lockedExcluded} locked config${if (outcome.lockedExcluded == 1) "" else "s"} excluded."
+                    } else {
+                        ""
+                    }
+                    ImportNotice(
+                        "Encrypted backup saved ($kb KB) with $modeNote for ${outcome.exported} unlocked server${if (outcome.exported == 1) "" else "s"}.$skippedLocked Keep your password safe — it is not stored in the file and cannot be recovered.",
+                        false
+                    )
+                },
+                onFailure = { error ->
+                    ImportNotice(error.message ?: "Could not export backup.", true)
+                }
+            )
+        }
+    }
+
+    fun importText(text: String) {
+        importNotice = null
+        importing = true
+        scope.launch {
+            val outcome = importMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val parsed = LinkImporter.parse(text)
+                        val merged = ProfileRepository.importProfiles(parsed.profiles)
+                        merged to parsed.skipped
+                    }
+                }
+            }
+            importing = false
+            importNotice = outcome.fold(
+                onSuccess = { (merged, skipped) ->
+                    buildImportTextNotice(merged, skipped)
+                },
+                onFailure = { error ->
+                    ImportNotice(error.message ?: "Could not import this link/account text.", true)
+                }
+            )
+        }
+    }
+
+    // Keep the monthly usage reset date accurate even when the app stays open
+    // across midnight on the first day of a new month.
+    LaunchedEffect(Unit) {
+        while (true) {
+            UsageRepository.ensureCurrentMonth()
+            delay(1000)
+        }
+    }
+
     // A .vdns opened from File Manager, Telegram or another app: jump to the
     // Servers tab so the import result is shown under the existing button.
     LaunchedEffect(incomingImportUri) {
         val uri = incomingImportUri ?: return@LaunchedEffect
         tab = 1
         onIncomingImportHandled()
-        importVdns(uri)
+        routeImportUri(uri)
     }
 
     val active = profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull()
@@ -106,7 +301,7 @@ fun AppRoot(
 
     fun toggle() {
         when (phase) {
-            VpnPhase.CONNECTED, VpnPhase.CONNECTING, VpnPhase.ERROR -> BdVpnService.disconnect(context)
+            VpnPhase.CONNECTED, VpnPhase.CONNECTING -> BdVpnService.disconnect(context)
             else -> {
                 val profile = active
                 if (profile == null) {
@@ -120,7 +315,15 @@ fun AppRoot(
 
     Scaffold(
         containerColor = BdColors.Page,
-        bottomBar = { BdBottomBar(selected = tab) { tab = it } }
+        bottomBar = {
+            BdBottomBar(selected = tab) { selected ->
+                if (selected == 3) {
+                    openTelegramChannel(context)
+                } else {
+                    tab = selected
+                }
+            }
+        }
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
@@ -136,19 +339,194 @@ fun AppRoot(
                     activeId = active?.id,
                     onSelect = { profile -> ProfileRepository.setActive(profile.id) },
                     importing = importing,
+                    exporting = exporting,
                     importNotice = importNotice,
                     onDismissImportNotice = { importNotice = null },
-                    onImportUri = { uri -> importVdns(uri) }
+                    onImportUri = { uri -> routeImportUri(uri) },
+                    onImportText = { text -> importText(text) },
+                    onExportUri = { uri, password, mode, hardwareId ->
+                        exportBackup(uri, password, mode, hardwareId)
+                    }
                 )
-                2 -> LogsScreen()
-                else -> TelegramScreen()
+                else -> LogsScreen()
             }
         }
+    }
+
+    if (showConnectedPopup) {
+        ConnectedEnjoyPopup()
     }
 
     if (settingsOpen) {
         SettingsDialog(onClose = { settingsOpen = false })
     }
+
+    val backupImport = pendingBackupImportUri
+    if (backupImport != null) {
+        BackupImportDialog(
+            fileName = pendingBackupImportName,
+            onDismiss = { pendingBackupImportUri = null },
+            onConfirm = { password ->
+                pendingBackupImportUri = null
+                importBackup(backupImport, password)
+            }
+        )
+    }
+}
+
+@Composable
+private fun ConnectedEnjoyPopup() {
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = false,
+            dismissOnClickOutside = false
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.35f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = Color.White,
+                modifier = Modifier
+                    .padding(horizontal = 36.dp)
+                    .widthIn(max = 300.dp)
+                    .fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(58.dp)
+                            .background(Color(0xFFD9F7EC), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .background(Color(0xFF16C79A), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "Enjoy 😎",
+                            color = BdColors.Ink,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = "You are now connected.",
+                            color = BdColors.InkSoft,
+                            fontSize = 13.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+const val TELEGRAM_URL = "https://t.me/TrickbuzzRaselBD/254"
+private const val TELEGRAM_PACKAGE = "org.telegram.messenger"
+
+/**
+ * Opens the official BD All Net Telegram channel directly in the Android
+ * Telegram app when installed, otherwise falls back to the default browser.
+ */
+private fun openTelegramChannel(context: Context) {
+    val uri = Uri.parse(TELEGRAM_URL)
+    val telegramIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+        setPackage(TELEGRAM_PACKAGE)
+    }
+    try {
+        context.startActivity(telegramIntent)
+        return
+    } catch (_: ActivityNotFoundException) {
+        // Telegram is not installed: fall through to the browser.
+    } catch (t: Throwable) {
+        LogStore.warn("Could not open Telegram app: ${t.message}")
+    }
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+    }.onFailure { t ->
+        LogStore.warn("Could not open Telegram link: ${t.message}")
+    }
+}
+
+private fun backupImportNotice(
+    result: Result<Pair<Int, VdnsImportOutcome>>
+): ImportNotice = result.fold(
+    onSuccess = { (total, outcome) ->
+        val added = outcome.added.size
+        val duplicates = outcome.duplicates.size
+        when {
+            added > 0 && duplicates > 0 -> ImportNotice(
+                "Restored $added locked server${if (added == 1) "" else "s"} from encrypted .bd backup. " +
+                    "Skipped $duplicates existing duplicate${if (duplicates == 1) "" else "s"}.",
+                false
+            )
+            added > 0 -> ImportNotice(
+                "Restored $added locked server${if (added == 1) "" else "s"} from encrypted .bd backup.",
+                false
+            )
+            else -> ImportNotice(
+                "Backup decrypted successfully. All $total server${if (total == 1) "" else "s"} " +
+                    "are already present; no new server was added.",
+                false
+            )
+        }
+    },
+    onFailure = { error ->
+        ImportNotice(error.message ?: "Could not import the selected backup.", true)
+    }
+)
+
+private data class BackupExportOutcome(
+    val bytes: Int,
+    val mode: BackupSecurityMode,
+    val exported: Int,
+    val lockedExcluded: Int
+)
+
+private fun buildImportTextNotice(
+    outcome: VdnsImportOutcome,
+    skipped: List<String>
+): ImportNotice {
+    val added = outcome.added.size
+    val duplicates = outcome.duplicates.size
+    val parts = mutableListOf<String>()
+    parts += when {
+        added > 0 -> "Imported $added server${if (added == 1) "" else "s"}."
+        else -> "No new server was added."
+    }
+    if (duplicates > 0) {
+        parts += "Skipped $duplicates duplicate${if (duplicates == 1) "" else "s"}."
+    }
+    if (skipped.isNotEmpty()) {
+        parts += "${skipped.size} unsupported link${if (skipped.size == 1) "" else "s"} skipped: " +
+            skipped.take(3).joinToString("; ")
+    }
+    return ImportNotice(parts.joinToString(" "), isError = added == 0 && skipped.isEmpty())
 }
 
 private fun importResultNotice(result: Result<VdnsImportOutcome>): ImportNotice =

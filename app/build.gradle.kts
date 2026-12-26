@@ -43,7 +43,7 @@ android {
         targetSdk = 34
         versionCode = appVersionCode
         versionName = appVersionName
-        buildConfigField("String", "CORE_VERSION", "\"Xray 26.11.9 / dnstt\"")
+        buildConfigField("String", "CORE_VERSION", "\"Xray 26.12.22 / dnstt / HC\"")
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"${updateManifestUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
         ndk {
             abiFilters += listOf("arm64-v8a")

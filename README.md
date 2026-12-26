@@ -9,13 +9,13 @@ Native Android VPN client (Kotlin + Jetpack Compose) with a Teal/White UI, a rea
 |---|---|
 | UI | Jetpack Compose + Material 3. Home (connect orb, live speed panel, active server card), Servers (add/edit/delete/select), Logs, Telegram, Settings dialog. |
 | VPN | `BdVpnService` extends `android.net.VpnService`. Captures IPv4 through a TUN device (`10.111.0.2/32`, default route, DNS 1.1.1.1 / 9.9.9.9). |
-| Data path | `Tun2Socks` (pure Kotlin) terminates TCP in-process, forwards each flow through the active proxy connector, and carries DNS-over-TCP through the same tunnel. |
-| Counters | Speed and totals are measured from bytes read/written on the TUN device — nothing is simulated. |
-| VLESS | Xray-core outbound, TCP or WebSocket, TLS or none. |
-| VMess | Xray-core outbound, AEAD (`alterId` 0 recommended), TCP or WebSocket, TLS or none. |
+| Data path | `Tun2Socks` (pure Kotlin) terminates TCP in-process with MSS/window-scale negotiation, receiver-window flow control, RTT-based retransmission backoff and bounded out-of-order buffering, forwards each flow through the active proxy connector, and carries DNS over persistent pipelined DNS-over-TCP connections (`DnsForwarder`, bounded-TTL cache) through the same tunnel. |
+| Counters | Session download/upload speed and totals are counted once at the real TUN interface boundary (bytes read from TUN = upload, bytes written to TUN = download, all protocols) with no synthetic traffic. Monthly usage is cumulative across sessions, stored reliably on-device, and reset to zero automatically on the 1st of each month. |
+| VLESS | Xray-core outbound (26.12.22), TCP or WebSocket, TLS or none, with VLESS Encryption (`encryption=none` for TLS, `mlkem768x25519plus…` key for NonTLS without TLS). Raw `vless://` links and full account cards can be pasted from Servers → **Paste Link / Account Text** or imported from `.vdns`. |
+| VMess | Xray-core outbound, AEAD (`alterId` 0 recommended), selectable VMess security/cipher (`auto`, `aes-128-gcm`, `chacha20-poly1305`, `none`, `zero`), TCP or WebSocket, TLS or none. |
 | Trojan | Xray-core outbound, TCP or WebSocket, TLS or none. |
 | SSH | sshj, every flow becomes a real SSH `direct-tcpip` channel. |
-| SlowDNS | Real `dnstt-client` process (DNS tunnel over UDP/53 to a `dnstt-server` whose target is SSH), with SSH inside the tunnel. DNS Resolver supports Automatic (real DNS + tunnel connectivity probe) or Manual; DNS Type supports Automatic or manual DNSTT/TXT (plus NULL, ST, FT, RX, VX, A, AAAA options that are probed and honestly rejected because the bundled dnstt core only tunnels TXT). |
+| SlowDNS | Selectable first-class protocol labelled **SlowDNS** (persisted/imported as `SLOWDNS`, legacy `DNSTT` accepted). Two separate tunnel implementations are shipped arm64-v8a: the standard `dnstt-client` (`libdnstt.so`) for normal SlowDNS/`dnstt-server`, and the separate HTTP Custom **HC** client (`libhcslowdns.so`) that performs the proprietary HC release authentication (`noise/hcauth` proof, certificate/offer exchange) and HC record encodings. HC mode is per-profile (a switch in the editor; account cards with `SlowDNS Mode ... HC`, `record-type` or `HTTP Custom` and `MTU` are auto-detected on import; `.vdns`/JSON can set `hcMode`, `mtu`, `backend: hc`). HC supports **AUTO, TXT, NULL, FT (DNSKEY/QTYPE 48), RX (HTTPS/QTYPE 65), VX (SVCB/QTYPE 64)**, UDP 53 direct resolver, Nameserver, Public Key and MTU (default 1232, sent as the EDNS(0) UDP payload size). AUTO compares HC FT/RX/VX with real HC tunnel probes and selects the fastest working mode (lowest measured probe time); TXT/NULL remain fallbacks if none of the three works. Standard SlowDNS keeps its existing client and supported types (`AUTO, TXT, NULL, A, AAAA, NS, CNAME, MX, SRV, 1F (SVCB), RX, VX`); RX maps to HTTPS (QTYPE 65, `-type HTTPS`), VX maps to SVCB (QTYPE 64, `-type SVCB`); FT/ST remain disabled for the standard client. The tunnel can carry an SSH login inside the tunnel (Server IP, Nameserver, Public Key, SSH username/password) or, for VLESS/VMess profiles, the Xray outbound: the tunnel starts first, exposes a real loopback listener (`127.0.0.1:10086` when free, otherwise a loopback port returned by the allocator) and Xray is pointed at that exact endpoint. DNS Resolver supports Automatic (real DNS + connectivity probes) or Manual. Legacy saved/imported values remain readable for profile/.vdns compatibility, and unsupported types are refused with a clear error. |
 
 No license key, account gate or trial timer exists anywhere in the app.
 
@@ -24,15 +24,27 @@ No license key, account gate or trial timer exists anywhere in the app.
 - **Home** — connect/disconnect orb, state line, live download/upload speed and
   session totals, active server card with protocol + validity chip.
 - **Servers** — profile list; protocol-aware editor; validation before saving;
-  delete confirmation; tap to make a profile active. SlowDNS profiles include
-  DNS Resolver (Automatic / Manual) and DNS Type (Automatic / manual) settings,
-  persisted with the profile, plus a real "Test resolver & DNS type" probe.
-- **Logs** — real messages from Xray, dnstt, sshj and the tun data path.
+  delete confirmation; tap to make a profile active. The editor now mirrors the
+  V2Ray DNS reference layout: a **SlowDNS** section first (DNS Resolver
+  Automatic/Manual, Nameserver, Public Key, full DNS Type list with
+  unsupported entries disabled) followed by the **Server protocol** section
+  (VLESS/VMess, server address, port, UUID, VMess Alter ID/security, TLS, SNI,
+  WebSocket path/host). Every shipped protocol (**VLESS, VMess, Trojan,
+  SSH, SlowDNS**) can be selected for new profiles and remains editable;
+  legacy persisted/imported `DNSTT` values load as **SlowDNS**. Choosing
+  **SlowDNS** asks for Server IP/host, Nameserver, Public Key, DNS resolver/
+  type and the SSH username/password that log in through the tunnel. For
+  VLESS/VMess, filling Nameserver + Public Key routes the Xray traffic through
+  the real SlowDNS tunnel; leaving them empty connects directly. A real
+  "Test resolver & DNS type" probe is available in the SlowDNS section.
+- **Logs** — real messages from Xray, dnstt, sshj and the tun data path, with a
+  green **Successfully Connected ✅** card on successful connection;
+  repetitive stream begin/end lifecycle noise is hidden.
 - **Telegram** — opens the community channel.
 - **Settings** (gear on Home) — Hardware ID (hashed `ANDROID_ID`), copy button,
   Background Running (battery-optimisation settings), Check for Updates
-  (`BuildConfig.UPDATE_MANIFEST_URL`; no channel is configured by default),
-  version/build line.
+  (reads the latest GitHub Release `latest.json` via
+  `BuildConfig.UPDATE_MANIFEST_URL`), version/build line.
 
 ## Project layout
 
@@ -43,15 +55,17 @@ app/src/main/java/com/bdallnet/vpn/
   model/Profile.kt           protocol enum + profile model
   data/                      ProfileRepository, LogStore
   vpn/BdVpnService.kt        VpnService + foreground notification + counters
-  vpn/Tun2Socks.kt           IPv4/TCP/UDP data path
+  vpn/Tun2Socks.kt           IPv4/TCP/UDP data path (TCP stack, DNS/ICMP handling)
+  vpn/DnsForwarder.kt        persistent pipelined DNS-over-TCP forwarder + cache
   vpn/VpnStatus.kt           observable connection state
   net/Connectors.kt          SOCKS5, SSH (sshj), direct
   core/XrayRunner.kt         generates Xray config, supervises the process
   core/DnsttRunner.kt        supervises dnstt-client
   util/Util.kt               formatting + Hardware ID
 app/src/main/jniLibs/arm64-v8a/
-  libxray.so                 Xray-core 26.11.9 (official android arm64 build)
-  libdnstt.so                dnstt-client (built from upstream source with Go)
+  libxray.so                 Xray-core 26.12.22 (official android arm64 build)
+  libdnstt.so                standard dnstt-client with -type support (arm64-v8a)
+  libhcslowdns.so            separate HTTP Custom SlowDNS HC client (-hc, -type, -mtu; arm64-v8a)
 ```
 
 The cores are stored under `lib*.so` names with `extractNativeLibs=true` and
@@ -80,9 +94,538 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.0-release.apk`, 30,471,720 bytes,
-SHA-256 `79203a844190a509b9bd4ec0b7b42dfb874a9aec3b9508128e3fa20c3fcdc506`.
-The build is `arm64-v8a` only because both cores are arm64 binaries.
+`bd-all-net-v1.0.55-release.apk`, 34,673,243 bytes,
+SHA-256 `f83fe3e675b7c479990e53e2eccab0a261a9a1fcb78ad81e2e46ff2a8ac19215`
+(versionCode 56 / versionName 1.0.55); prior artifacts including
+`bd-all-net-v1.0.53-release.apk` and older are kept.
+
+v1.0.55 compatibility restore and cumulative v1.0.53 baseline:
+- Restores all five original protocols (**VLESS, VMess, Trojan, SSH,
+  SlowDNS**) to the new-profile editor; Trojan and SSH are no longer limited
+  to editing existing profiles. All existing profiles, configurations and
+  user data are preserved.
+- Legacy `DNSTT` protocol values in saved profiles, JSON, `.vdns` and link
+  imports now resolve to **SlowDNS** instead of silently falling back to
+  VLESS. The `DNSKEY` alias maps to HC `FT` (QTYPE 48).
+- Paid/unpaid account-card paste (`LinkImporter`) recognises `SlowDNS Host`,
+  `SlowDNS Domain`, `Nameserver`, `SlowDNS Nameserver` and `Public Key`
+  labels, and applies SlowDNS metadata to local-tunnel **VLESS, VMess and
+  Trojan** links; direct links remain direct.
+- RX (`-type HTTPS` QTYPE 65), VX (`-type SVCB` QTYPE 64), HC FT
+  (`-type FT` / DNSKEY QTYPE 48), TXT/NULL and standard SlowDNS keep their
+  verified record mappings; no protocol, core or SlowDNS HC/standard path is
+  disabled.
+- Includes the complete v1.0.53 feature baseline: real-time monotonic VPN
+  timer, compact 2-second "Enjoy 😎" connected popup, accurate session/monthly
+  usage tracking, Servers action cards, premium UI, `.bd` encrypted backup/
+  locking, `.vdns` and link import, and SlowDNS HC/standard support.
+- Static compile and signed release build PASS; on-device runtime/visual
+  validation is NOT TESTED / BLOCKED from Termux (no adb/device transport).
+
+v1.0.40 Logs screen connection-aware runtime display:
+- Before connection: shows all useful live logs (Xray, TCP, DNS, connection
+  progress, warnings, errors), hiding only stream lifecycle noise, redundant
+  disconnect text lines and consecutive duplicates.
+- On successful connect: appends `Successfully Connected ✅` as the final
+  visible log entry and stops adding new runtime logs to the Logs UI; earlier
+  useful logs are preserved.
+- On disconnect: appends `Disconnected`, drops connected/teardown chatter, and
+  resumes live useful logs for the next connection attempt.
+- Internal logging, VPN traffic, tunnel processes, background services and
+  protocols are unchanged; suppression is only in `LogsScreen.kt`.
+- Existing Logs UI design, colors, timestamps and clear button preserved.
+
+v1.0.39 Logs screen useful real-time runtime logs restored:
+- Shows `Successfully Connected ✅` on connect and `Disconnected` on
+  disconnect (green/neutral status cards, existing design).
+- Shows useful runtime entries live while connected: `TCP connected IP:PORT`,
+  Xray `accepted` entries, and important tunnel/connection errors and failure
+  messages.
+- Hides only noisy `begin stream` / `end stream` / stream/session lifecycle
+  lines, duplicate consecutive entries, redundant disconnect text lines, and
+  unnecessary internal setup/probe debug INFO logs.
+- WARN/ERROR connection and failure messages remain visible; runtime logging
+  itself and all VPN/tunnel/protocol behavior are unchanged.
+- Only `LogsScreen.kt` changed in app code; Logs layout, colors, clear-log
+  button and all other screens/features are unchanged.
+
+v1.0.38 Logs screen status-only display:
+- The Logs screen shows exactly `Successfully Connected ✅` (green card) when
+  the VPN connects and exactly `Disconnected` when the VPN is disconnected.
+- Runtime Xray, DNSTT, TCP, connected/accepted, stream lifecycle and other
+  repeating connection logs are no longer rendered in the Logs UI; they are
+  only suppressed from display and background VPN/tunnel behavior is
+  untouched.
+- Duplicate connection status entries are prevented; the existing Logs screen
+  design, colors and clear-log button are unchanged.
+- Only `LogsScreen.kt` changed in app code; no service, tunnel, protocol,
+  profile or traffic code was modified.
+
+v1.0.37 performance, stability and real connectivity optimization:
+- Added a real end-to-end connectivity checker (`ConnectivityChecker.kt`)
+  that sends HTTP requests through the active tunnel connector (Xray SOCKS5,
+  SSH direct-tcpip or direct) and tries only the eight approved endpoints in
+  order: `connectivitycheck.gstatic.com/generate_204`,
+  `www.gstatic.com/generate_204`, `www.google.com/generate_204`,
+  `clients3.google.com/generate_204`,
+  `connectivitycheck.android.com/generate_204`,
+  `play.googleapis.com/generate_204`, `cp.cloudflare.com/generate_204` and
+  `cp.cloudflare.com/`. Each endpoint has a bounded timeout with automatic
+  fallback; status, latency and detail are real measured values.
+- Home shows the measured connectivity result and latency while connected
+  (`Internet OK • N ms`), checking/offline states, and reconnects
+  automatically after two consecutive connectivity failures.
+- Connection lifecycle now has connect watchdogs (60 s standard, 180 s
+  SlowDNS), bounded teardown, failure reporting, automatic reconnect with
+  exponential backoff (2 s to 30 s, max 6 attempts) and cancellation-safe
+  disconnect handling so a manual disconnect is never overridden by a racing
+  auto-reconnect. Network changes trigger a bounded reconnect.
+- Performance tuning: larger TUN2SOCKS TCP receive window/queues with bounded
+  memory, larger DNS cache with expired-entry cleanup, Xray stream socket
+  options (`tcpNoDelay`, keepalive interval), and SlowDNS/HC MTU clamped to
+  the safe 512–1400 range (the standard dnstt client invocation is unchanged).
+- All existing protocols, profiles, server configurations, UI design and user
+  data are preserved.
+
+v1.0.52 accurate VPN data usage tracking:
+- Session Usage: total Download + Upload bytes are counted from the actual TUN
+  interface for the current connection, shown live as a GB/MB total with
+  per-direction breakdown, and reset to 0 immediately on disconnect; every new
+  connection starts from zero.
+- Monthly Usage: cumulative Download + Upload across all VPN sessions, persisted
+  on-device (survives disconnect, reconnect, app restart and device reboot) and
+  automatically reset to zero on the 1st day of each month (the Home card shows
+  the next reset date). Also displays actual live Download and Upload speeds.
+- Accuracy: Tun2Socks counts each byte exactly once at the TUN boundary (bytes
+  read from TUN = upload, bytes written to TUN = download); all protocols routed
+  through the VPN interface are tracked and payload/header/retransmit duplicate
+  counting is removed. Monthly totals are flushed every second while connected
+  and synchronously on teardown.
+- UI: Home adds Session Usage (This Connection) and Monthly Usage (This Month)
+  rows below the existing speed cards using the same teal/white BD All Net
+  design; existing screens, profiles, protocols, native cores and user data are
+  preserved. On-device runtime/visual validation is NOT TESTED / BLOCKED from
+  Termux (no adb/device transport).
+
+v1.0.51 connectivity, recovery and speed-accounting fix:
+- False CONNECTED status removed: after the proxy data path starts, the app now
+  performs a real end-to-end HTTP connectivity check (through the same tunnel
+  connector used by user flows) while the UI stays CONNECTING. Only a
+  successful check promotes the session to CONNECTED; a failure reports ERROR
+  with the real reason (or retries automatically on automatic reconnects)
+  instead of showing a misleading CONNECTED state. SlowDNS profiles get a
+  longer 40 s initial verification budget; standard profiles 20 s.
+- Tunnel health and recovery: the verifier now also checks that the TUN read
+  loop is alive and reconnects if it stopped. Verification interval shortened
+  to 15 s (still requiring two consecutive real failures before reconnecting),
+  and Xray multiplex fallback also applies when the initial verification
+  fails on VLESS/VMess.
+- Reconnect-loop prevention: automatic reconnects are de-duplicated so a
+  second failure during teardown cannot consume attempts or start twice;
+  network-change reconnects now require at least 5 s of stable connection and
+  a 12 s cooldown for both automatic-resolver and other profiles, and are
+  ignored while a reconnect is already pending. Explicit user disconnect still
+  cancels all pending automatic retries.
+- DNS fallback: the DNS forwarder still prefers the resolver the client chose,
+  but if it is blocked/timed out/SERVFAIL/REFUSED through the tunnel it
+  transparently retries the query against the other well-known resolvers
+  (1.1.1.1, 9.9.9.9, 8.8.8.8) within the same bounded timeout. SlowDNS
+  profiles get a 12 s DNS budget (6 s standard). No direct/leaking DNS path.
+- Accurate speed/totals: download/upload counters now measure only unique
+  application payload actually forwarded through the tunnel (TCP payload bytes
+  and DNS wire query/response bytes); IP/TCP headers, ACKs, SYN/FIN/RST,
+  window updates and retransmissions are no longer counted, so speed no
+  longer includes protocol overhead or phantom retransmission traffic.
+- Existing protocols, profiles, Xray/SlowDNS configuration, native cores, UI
+  design and user data are preserved. On-device runtime/throughput validation
+  is NOT TESTED / BLOCKED from Termux (no adb/device transport); compile and
+  signed release build PASS.
+
+v1.0.50 main Connect button redesign (video reference):
+- Only the Home Connect button was redesigned, matching the uploaded demo
+  recording: a circular filled button with an animated outer ring/glow and
+  centered glyph + label.
+  - Disconnected: animated pink circular `CONNECT` button.
+  - Connecting: orange circular `CANCEL` button with rotating sync-arrow icon
+    and rotating outer ring arcs. Tapping it calls the existing
+    `BdVpnService.disconnect` cancellation path for the ongoing attempt.
+  - Connected: green circular `DISCONNECT` button; tapping disconnects via the
+    existing VPN service logic.
+  - Disconnecting: orange `DISCONNECT` transitional state (tap disabled).
+- Smooth color, scale and ring/glow transitions; responsive diameter derived
+  from available width (clamped ~148–214 dp) so it fits all screen sizes.
+- Light theme, page background, cards, typography, navigation, status texts,
+  all other screens, protocols and VPN logic are unchanged. Only
+  `ui/HomeScreen.kt` app code changed. On-device visual/runtime validation is
+  NOT TESTED / BLOCKED from Termux (no adb/device transport).
+
+v1.0.49 measured VLESS/VMess multiplex optimization:
+- Real live-server A/B tests from Termux using the bundled Xray 26.12.22 core
+  against the same VLESS/VMess WS TLS endpoints on 443, 2 randomized rounds
+  each: enabling the Xray 26.12 `settings.multiplex` (`maxInnerConns=8`)
+  reduced repeated HTTPS request median latency from ~3.25–3.32 s to
+  ~1.28–1.32 s and raised 4-stream parallel 1 MiB download aggregate from
+  ~557–594 KB/s to ~786–1,199 KB/s, with the best single-stream runs reaching
+  ~563–603 KB/s vs ~243–290 KB/s. Upload stayed in the same noisy ~21–57 KB/s
+  band on the degraded mobile link.
+- `XrayRunner.kt` now emits `settings.multiplex = {"maxInnerConns": 8}` for
+  VLESS and VMess outbounds (including SlowDNS-carried Xray profiles).
+  Everything else in the outbound config, transports, sockopt, profiles,
+  credentials, protocols and UI is unchanged.
+- Compatibility fallback: if two consecutive post-connect connectivity checks
+  fail on a VLESS/VMess profile, `BdVpnService.kt` disables multiplex for that
+  profile/server and auto-reconnects without it (servers that reject the new
+  Xray multiplex protocol keep working). Trojan, SSH, SlowDNS internals,
+  Tun2Socks and native cores are unchanged.
+- On-device APK runtime/UI validation remains NOT TESTED / BLOCKED from Termux
+  (no adb/device transport).
+
+v1.0.48 measured SlowDNS HC AUTO probe reliability:
+- Real live-server measurements from Termux (2026-12-26, resolver
+  `148.113.37.179:53`, domain `slowdns.hasibur.cc.cd`, HC client
+  `libhcslowdns.so`, MTU 1232): 27 interleaved FT/RX/VX SSH-banner tunnel
+  probes completed in 2.1–7.8 s when healthy; the old 5 s single-attempt probe
+  discarded slow-but-valid starts (6/27 exceeded 5 s) and transient stalls
+  cleared when retried. HC AUTO now gives each FT/RX/VX probe (and the
+  TXT/NULL fallback probes) a 10 s budget and one retry on failure; it still
+  selects the lowest real measured probe time. Non-HC probing is unchanged.
+- Real data-path transfers through the live HC tunnel (SSH and HTTPS
+  keep-alive through the same tunnel; 1 MiB download / 512 KiB upload): FT and
+  RX delivered ~40–47 KB/s down and ~13 KB/s up on the degraded mobile link,
+  while VX was slower/inconsistent in the same window. Real A/B tests of HC
+  client tuning flags (`-poll-limit` 32/64/128, `-kcp-rcv` 1024) showed no
+  consistent gain, so no KCP/MTU/buffer changes were applied.
+- Real `libxray.so` 26.12.22 tests from Termux against the live VLESS/VMess WS
+  TLS endpoints on 443 using the app's outbound config: both delivered
+  ~240–270 KB/s download (2 MiB) and ~37 KB/s upload with ~3.1–3.4 s trace
+  median; the legacy `mux` key is ignored by Xray 26.12 (the new
+  `settings.multiplex` behavior is covered in v1.0.49), and `tcpFastOpen`
+  showed no measurable gain. Tun2Socks, profiles, credentials and UI handling
+  remained unchanged in v1.0.48.
+- Only `SlowDnsProbe.kt` changed (HC probe timeout/retry). On-device APK
+  runtime, TUN throughput and real UI/latency validation were NOT TESTED /
+  BLOCKED from Termux (no adb/device transport).
+
+v1.0.47 Telegram tab direct open:
+- Tapping the bottom-bar Telegram tab no longer opens an in-app Telegram
+  screen (the old screen, buttons, cards, core-version text and options were
+  removed / `TelegramScreen.kt` deleted). It directly opens
+  `https://t.me/TrickbuzzRaselBD/254` in the Android Telegram app
+  (`org.telegram.messenger`) when installed, otherwise in the default browser.
+  The tab selection stays on the current screen, and all other tabs, UI,
+  onboarding and features are unchanged.
+
+v1.0.46 app-bar title fit:
+- The top app-bar `BD ALL NET` title is now measured against the actual
+  available header width (with current font scale) and keeps 21 sp when it
+  fits, stepping down in 0.5 sp increments only when needed (down to 10 sp)
+  so the complete `BD ALL NET` wordmark stays on one line without ellipsis on
+  narrow screens or large font scales. `B` green, `D` red, `ALL` bold black,
+  `NET` bold red are unchanged; menu and notification icons, spacing of all
+  other titles, UI, icons and functionality are untouched.
+
+v1.0.45 app-bar title colors:
+- The top app-bar title `BD All Net` now uses the official logo colors:
+  `B` green `#036502`, `D` red `#FD0200`, `ALL` black `#000000`, `NET` red
+  `#FD0200`, remaining bold. Existing font size (21 sp), bold weight,
+  letter-spacing, alignment, position, ellipsis behavior and all other header
+  titles are unchanged; implemented only via an `AnnotatedString` in
+  `Components.kt` (no UI, icon, color or functionality changes elsewhere).
+
+v1.0.44 notification icon update:
+- Replaced the VPN foreground/connected service notification icons with the
+  official BD All Net logo: white monochrome status-bar small icon
+  (`ic_stat_vpn`, 24–96 px across densities, made from the exact logo shapes)
+  and the full-color logo as the notification large icon
+  (`ic_notification_large`, 256 px @ xxxhdpi). Applied to every notification
+  built by `BdVpnService` (connecting, connected, reconnecting, disconnecting,
+  failed). Title, text, ping/latency, actions, notification ID/channel and
+  connection behavior unchanged; launcher icon, UI, VPN core and unrelated
+  files untouched.
+
+v1.0.43 launcher icon update:
+- Replaced every launcher icon asset (legacy `mipmap-*/ic_launcher.png`,
+  `mipmap-*/ic_launcher_round.png`, adaptive foreground
+  `drawable-xxxhdpi/ic_launcher_foreground.png`, adaptive background color
+  `#FFFFFF`) with the exact supplied BD All Net logo. Logo proportions and
+  green/red/black/white colors are preserved; the circular logo is centered on
+  white and fitted inside the Android adaptive safe zone (256 px of the 264 px
+  66 dp safe zone on the 432 px 108 dp canvas). Round legacy icon keeps its
+  circular silhouette and square legacy icon keeps its rounded-square
+  silhouette. No app UI, feature, package name, protocol or data change.
+
+v1.0.42 performance and real-measurement refinement:
+- SlowDNS HC `AUTO` now compares the named HC modes FT, RX and VX with real
+  end-to-end tunnel probes and keeps the fastest working mode (lowest measured
+  probe time) for the current resolver/network; TXT/NULL remain fallbacks when
+  none of the three works. Manual type selections and standard dnstt AUTO order
+  are unchanged; no unmeasured speed value is reported.
+- `Tun2Socks` hot path removes two 4-byte IP-address allocations per packet for
+  established TCP flows, removes one read-buffer copy per receive, and keeps
+  all TCP/MSS/window/queue values unchanged. Loopback core-start polling is
+  faster (60 ms vs 150 ms) to reduce connect setup delay.
+- Real connectivity measurement now takes up to three real probes on the
+  working approved endpoint (within the existing timeout), exposing measured
+  average ping, jitter (mean absolute RTT difference) and probe loss
+  (failed/attempted probes). Home shows these only when multiple probes ran;
+  connectivity endpoints are never used as speed-test data. Download/upload
+  speed and totals remain real TUN byte counters with elapsed time measured by
+  monotonic clock.
+- Xray VLESS/VMess WebSocket/TCP/TLS configuration, SlowDNS configured MTU
+  (512–1400 clamp, default 1232), DNS settings, profiles, credentials, UI
+  layout, one-click connect and user data are preserved unchanged. No
+  unverified MTU/MSS/congestion/buffer value was changed; real-device
+  before/after benchmarks remain required before such tuning.
+
+v1.0.41 performance and measurement refinement:
+- `Tun2Socks` upload pump now coalesces immediately queued client TCP segments
+  into one write (up to 16 KiB). A lone segment is still written immediately;
+  under load this removes per-segment write/flush overhead through SOCKS5, SSH
+  and SlowDNS while keeping the same receive-window accounting, ordering and
+  backpressure. No buffer/MTU/TCP tuning values were changed.
+- SlowDNS HC `AUTO` probes supported record types in measured fastest-first
+  order: FT, RX, TXT, NULL, VX (live HC measurements: FT/RX ahead of TXT/NULL/VX).
+  If a server does not support a type, its real tunnel probe fails and the next
+  candidate is tried; saved detector choices still go first after revalidation.
+  Standard dnstt ordering and all manual DNS-type selections are unchanged.
+- Home live speed/upload/download totals remain real bytes read/written on the
+  TUN device (1024-based B/s, KB/s, MB/s, GB/s units); Home latency remains the
+  real measured connectivity-probe round trip (never a connectivity endpoint
+  used as a speed result). No UI or protocol/profile behavior changed.
+
+v1.0.36 official BD All Net launcher icon:
+- Added the provided final BD All Net logo as the Android launcher icon,
+  preserving the gold circle, teal BD emblem, Wi-Fi symbol and red-green BD
+  text exactly.
+- Legacy launcher PNGs at mdpi (48), hdpi (72), xhdpi (96), xxhdpi (144) and
+  xxxhdpi (192) for both square and round icons.
+- Adaptive icon assets for API 26+: dark backdrop color, transparent logo
+  foreground sized inside the safe zone, and `ic_launcher.xml` /
+  `ic_launcher_round.xml`; manifest `roundIcon` points to the new round icon.
+- No other UI, features, protocols or functionality changed.
+
+v1.0.35 Home server card expiry pill badge:
+- The active server card on the Home screen now shows the expiry as a
+  premium green/teal pill badge with dynamic status text in the exact form
+  `ACTIVE • 4 DAYS LEFT` (or `ACTIVE • UNLIMITED` / `EXPIRED • 0 DAYS LEFT`).
+- No "Premium VIP" text or crown icon is present; server name, icon, card
+  layout, DNS line and all existing functionality are unchanged.
+- Only `HomeScreen.kt` changed in app code; no unrelated changes.
+
+v1.0.34 Export Config saved password via Android Keystore:
+- When the user enters a valid backup password and continues from the Export
+  Config dialog, it is encrypted with an AES-256-GCM key held in Android
+  Keystore and only ciphertext + IV are kept in app-private storage
+  (`ExportPasswordStore`); failures are non-fatal.
+- Future Export Config dialogs automatically load and reuse the saved
+  password, remaining masked by default with the existing Show/Hide toggle.
+- The password is still never written into exported `.bd` files or logs;
+  export and import formats and all existing functionality are unchanged.
+- Only `BackupDialogs.kt` and new `ExportPasswordStore.kt` changed in app code;
+  no unrelated changes.
+
+v1.0.33 Export Config security mode display order:
+- In the Export Config dialog's **Choose Security Mode** section, **Password
+  Only Lock** now appears above **Hardware ID Lock**.
+- Both options, their default selection, selection behavior, descriptions,
+  icons, validation and all existing export functionality are unchanged.
+- Only `BackupDialogs.kt` changed in app code; no unrelated changes.
+
+v1.0.32 Export Config filename input empty by default:
+- The Export Config dialog's **Backup File Name** input is completely empty
+  on open; the prefilled `bd-all-net-backup` text and placeholder were
+  removed.
+- The `.bd` extension display (`Saved as: <name>.bd` /
+  `.bd is added automatically`), filename validation (required, invalid
+  characters, trailing dot, max length), summary and folder-picker export flow
+  remain unchanged.
+- Only `BackupDialogs.kt` changed in app code; no unrelated changes.
+
+v1.0.31 Logs screen UI restored + connected card + stream noise filter:
+- Logs screen restores the exact existing card/list design (header, clear
+  icon, timestamps, teal level indicators, empty state, bottom navigation).
+- When the VPN reaches `CONNECTED`, a separate green-highlighted log card
+  showing **Successfully Connected ✅** (with the genuine session-start
+  timestamp) is appended to the timeline and kept as a real connection event.
+- Genuine Xray and useful TCP live logs are shown again.
+- Repetitive/internal `begin stream` / `end stream`, stream copy/session
+  lifecycle entries from the bundled DNSTT/HC client are hidden on the Logs
+  screen only; all WARN/ERROR entries and genuine connection messages remain.
+- Only `LogsScreen.kt` changed in app code; all VPN functionality, profiles,
+  encryption, `.bd` management and other screens/features are unchanged.
+
+v1.0.30 locked `.bd` multiple import + delete:
+- Importing the same encrypted `.bd` backup multiple times now always adds a
+  separate new locked server entry for every profile in the backup; nothing is
+  deduplicated, matched or overwritten, and every imported entry gets a fresh
+  unique internal UUID. Existing unlocked and locked profiles are preserved.
+- Decryption, password protection, Hardware ID Lock, Password Only Lock,
+  lock mode, original `.bd` filename and expiry remain preserved unchanged.
+- Locked file rows now show a **Delete** icon beside each entry (Edit remains
+  hidden). Tapping Delete opens a confirmation dialog naming only the locked
+  `.bd` filename and clarifying that the original `.bd` file will not change.
+- Confirming deletes only the selected stored entry by id; other profiles and
+  the original `.bd` file are untouched. Locked entries are never unlocked or
+  decrypted by deletion.
+- Only `.bd` locked import/delete management changed; VPN protocols/logic,
+  encryption, Logs screen, Export dialog, profiles and other UI/features are
+  unchanged.
+
+v1.0.29 Logs screen connection status + real ping:
+- Logs screen no longer shows raw Xray, DNSTT, TCP or internal debug log text.
+- When connected it shows only **Successfully Connected ✅** and the actual
+  active-server ping in `ms`, measured by a real TCP connect test bound to the
+  non-VPN underlying network when available; no simulated or cached fake
+  values are shown.
+- Ping auto-refreshes every 5 seconds while connected and can be refreshed
+  manually from the header; failures show `Ping unavailable`.
+- Other states show only essential status: Connecting…, Disconnecting…,
+  Connection Failed or Not Connected.
+- Only `LogsScreen.kt` changed in app code; theme, navigation, VPN protocols,
+  connection logic, profiles, encryption and all other screens/features are
+  unchanged.
+
+v1.0.28 Export Config filename field:
+- Export Config dialog now has a **Backup File Name** input at the top,
+  defaulting to `bd-all-net-backup`; the `.bd` extension is appended
+  automatically (a typed `.bd` is not duplicated).
+- Empty names, path/unsafe characters (`/ \ : * ? " < > |`, control
+  characters), names ending in a dot and names over 120 characters are
+  rejected with a clear error before review.
+- The entered filename (for example `my-backup.bd`) is shown in the Export
+  Summary and passed as the suggested filename to Android's folder picker.
+- Only the Export Config dialog and its filename plumbing to the existing
+  folder-picker launch changed; Hardware ID Lock, Password Only Lock, password
+  field, AES-256-GCM encryption, locked `.bd` protections, `.vdns` import, VPN
+  logic and all other screens/features are unchanged.
+
+v1.0.27 locked `.bd` backup duplicate import fix:
+- When an imported encrypted `.bd` backup contains a locked profile matching
+  an existing unlocked profile, the imported entry is now restored as its own
+  locked profile instead of being skipped as a duplicate. Duplicate suppression
+  for `.bd` imports considers only already-locked entries.
+- The restored locked profile keeps full locked protection: only the original
+  `.bd` file name, **LOCKED** badge, ACTIVE/EXPIRED expiry status and lock type
+  are visible; Edit/Delete are hidden and viewing, editing, deleting,
+  extracting, copying and exporting remain blocked.
+- The existing unlocked profile and its server credentials are never matched,
+  overwritten or modified; colliding IDs are regenerated. Unrelated profiles,
+  VPN functionality, UI, navigation and existing data are unchanged.
+- `.bd` import/export encryption, AES-256-GCM authentication, Hardware ID Lock,
+  Password Only Lock, legacy v1 compatibility and `.vdns` import are unchanged.
+
+v1.0.26 locked `.bd` file protection:
+- Profiles imported from Password-Locked or Hardware-ID-Locked `.bd` files
+  store and display only the original `.bd` file name (never the server name)
+  with the **LOCKED** badge and ACTIVE/EXPIRED expiry status.
+- Locked file cards hide edit/delete actions; tapping a locked file opens a
+  read-only lock notice showing only File Name, Status, Expiry and Lock Type,
+  plus an **ACCESS DENIED** panel. No server name, domain, IP, port, UUID,
+  password, SNI or configuration details are shown.
+- Locked `.bd` entries are never previewed, edited, extracted, copied, shared,
+  exported or included in `.bd` exports; locked profiles remain usable for
+  VPN connections internally.
+- `.bd` import/export still uses AES-256-GCM authentication with PBKDF2
+  (210,000 iterations), rejects wrong passwords/tampered files, preserves
+  Hardware ID Lock and Password Only Lock, and keeps legacy v1 compatibility.
+- Unlocked configurations, navigation, VPN logic, design and unrelated
+  features are unchanged.
+
+v1.0.25 Servers screen cleanup:
+- Removed only the **Copy Hardware ID** button (icon, text and its wrapper)
+  from the Servers screen.
+- Hardware ID generation, Hardware ID Lock, `.bd` import/export, Password
+  Only Lock, AES-256-GCM encryption, profiles, VPN logic, design, navigation
+  and all other UI are unchanged.
+
+v1.0.24 `.bd` locked-server UI and protection:
+- Profiles imported from encrypted `.bd` backups are marked locked and shown
+  with a lock icon and **LOCKED** badge on the Servers screen.
+- Locked cards keep only server name and status visible; domain, IP, port,
+  UUID, password, SNI and all other configuration details are hidden.
+- Locked cards show **ACTIVE** with remaining days, or **EXPIRED** with
+  `0 days left` when expired; expired profiles remain locked and protected.
+- Viewing, editing, deleting, copying, sharing and exporting locked profiles
+  are blocked (repository `upsert`/`delete` refuse locked profiles and
+  `exportJson` excludes them); unlocked profiles stay fully functional.
+- Hardware ID Lock and Password Only Lock modes, AES-256-GCM authentication,
+  and legacy v1 `.bd` import compatibility are unchanged.
+- VPN connection logic, navigation, theme and unrelated UI were not changed.
+
+v1.0.23 `.bd` Config Export/Import security modes:
+- Export dialog now offers two explicit modes: **Hardware ID Lock** (bound to
+  this device's app-scoped Android ID via `HardwareId.raw`, only a device with
+  the matching Hardware ID and correct password can import) and **Password
+  Only Lock** (no device binding; importable on any Android phone with the
+  correct password).
+- Separate **Copy Hardware ID** option on the Servers screen plus a copy
+  button in the Export Config dialog.
+- Password is asked only once (no Confirm Password field) and has a
+  Show/Hide toggle on both export and import dialogs.
+- Export shows a full summary (Mode, Hardware ID or "Any Android phone",
+  AES-256-GCM, masked password, profile count, `.bd`) and a mode-specific
+  warning before the final **Export Now** action.
+- New `.bd` format version 2 keeps AES-256-GCM (128-bit tag) and
+  PBKDF2-HMAC-SHA256 (210,000 iterations) with a fresh random 16-byte salt and
+  12-byte nonce per export; the mode and bound Hardware ID are in the
+  authenticated GCM AAD header. Password is never stored in the file.
+- Legacy version-1 `.bd` backups remain importable as password-only backups.
+- Only `.bd` export/import UI and data layer changed; VPN logic, existing
+  profiles, navigation, other screens and settings are unchanged.
+
+v1.0.22 one-time Telegram welcome screen redesign: white background with
+teal accents, centered Trickbuzz RASEL channel logo
+(`res/drawable/ic_trickbuzz_rasel_logo.png`, cropped as a circular logo from
+the approved reference image), BD All Net title with short teal bar + dot,
+gradient teal JOIN TELEGRAM CHANNEL pill with Telegram icon and chevron,
+white outlined CONTINUE TO APP pill with circular chevron, and bottom
+instruction text with small Telegram icon. Channel link remains
+`https://t.me/TrickbuzzRaselBD/254`; Continue remains gated until Join is
+tapped and the one-time completion flag in `MainActivity` is unchanged. No
+other screen, VPN logic, navigation or settings changed.
+
+v1.0.21 encrypted `.bd` backup:
+- Servers screen import button is labelled `Import Config (.bd)`; existing
+  `.vdns` import support remains intact. Paste Link / Account Text, Edit,
+  Delete and all VPN features are unchanged.
+- New `Export Backup` option asks for a user-chosen password (minimum 8
+  characters, confirmed), then opens Android's system document picker so the
+  user can save `bd-all-net-backup-YYYYMMDD-HHmmss.bd` to Downloads or any
+  selected folder.
+- `.bd` files are encrypted with AES-256-GCM (128-bit tag), key derived via
+  PBKDF2-HMAC-SHA256 (210,000 iterations) from the password with a fresh
+  random 16-byte salt and 12-byte nonce per export; header and nonce are
+  authenticated as GCM AAD. The password is never stored in the file.
+- Importing a `.bd` file requires the correct password; wrong passwords and
+  modified/corrupted files are rejected by the GCM authentication tag.
+  Restored profiles are merged into existing profiles without deleting or
+  overwriting existing data (duplicate identities are skipped, colliding ids
+  are regenerated). The Java/JCA round-trip self-test confirmed round-trip,
+  unique salt/nonce, wrong-password rejection, tamper rejection and no
+  password bytes in the file.
+
+v1.0.20 one-time Telegram join screen: on first launch only, a white + teal
+welcome screen offers the official channel link
+`https://t.me/TrickbuzzRaselBD/254` with a prominent JOIN TELEGRAM CHANNEL
+button; after tapping Join, CONTINUE TO APP opens the existing app and stores
+completion in `SharedPreferences` (`bdallnet_onboarding` /
+`telegram_join_completed`) so the screen is skipped on later launches and
+restarts. No Telegram membership verification is performed or claimed;
+completion is local after the channel is opened. VPN logic, server settings
+and existing screens are unchanged.
+
+v1.0.19 Home power-button alignment fix: the Connect/Disconnect orb is
+centered horizontally via a full-width centered container and column
+alignment, and status labels centered across the available width. Only
+`ui/HomeScreen.kt` layout modifiers changed; design, VPN logic, server
+card, navigation and all other UI are unchanged from v1.0.18.
+
+v1.0.18 premium UI: white + teal theme, rounded cards, restored Active
+Server card on Home (no Auto Select), bottom navigation tabs Home / Servers /
+Logs / Telegram (Profile tab replaced by Telegram linking to
+`https://t.me/TrickbuzzRaselBD/254`). All VPN protocols, SlowDNS HC/standard
+cores, resolver logic and configurations are unchanged.
+The build is `arm64-v8a` only because all cores are arm64 binaries.
 
 ## GitHub Actions release workflow
 
@@ -111,12 +654,18 @@ The workflow publishes four release assets: the signed APK
 `version_code` when dispatching manually. The workflow does not upload signing
 keys or passwords as artifacts.
 
+The publish step is idempotent: if the release for the tag already exists it is
+reused (never deleted or recreated), assets whose checksum/content already
+matches are skipped, and missing or changed assets are uploaded/replaced in
+place. Re-running a tag release whose assets already match succeeds without
+changing it; existing tags and previous releases are preserved.
+
 ## Core provenance
 
 | File | Source | SHA-256 |
 |---|---|---|
 | `libxray.so` | Xray-core v26.11.9 `Xray-android-arm64-v8a.zip` from GitHub releases | `dbfe83c136ebb58635f5ad4e21d1df077473aa6fc4bfa1b7ee193516d0af8255` |
-| `libdnstt.so` | built with `CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build` from `https://www.bamsoftware.com/git/dnstt.git` (`./dnstt-client`) | `db6b91337ebe6dc3d229c4b5a237719be32f061ea2bf278c8532da98a9fbc0d4` |
+| `libdnstt.so` | reference `dnstt-client` with `-type` support, arm64-v8a, extracted from the `V2Ray_DNS` Android APK; arguments `-udp`, `-type`, `-pubkey` | `f8238ad36eac16f7ec2facd2d28d81b4d0b503fec6c38d89741f5e72e5150efe` |
 
 Xray outbound configs were validated with `xray run -test` (VLESS/VMess/Trojan,
 WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
@@ -124,15 +673,70 @@ WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
 
 ## Protocol notes and current limits
 
-- **SlowDNS** requires a working `dnstt-server` (SlowDNS server) configured to
-  forward to SSH, plus its 64-hex server public key, tunnel domain and SSH
-  credentials. Resolver defaults to `<server>:53` when left empty.
+- **SlowDNS** (protocol label `SlowDNS`, persisted/imported as `SLOWDNS`,
+  legacy `DNSTT` accepted) requires a working `dnstt-server` (standard SlowDNS
+  server) and its
+  64-hex server public key plus the tunnel domain (`Nameserver`). The legacy
+  SSH-style profile also needs SSH credentials; for VLESS/VMess the same
+  Nameserver + Public Key fields make the app start DNSTT first and route the
+  Xray outbound through the real local endpoint it returns
+  (`127.0.0.1:10086` when free, otherwise an ephemeral loopback port). Resolver
+  AUTO sends real DNS probes (with timeout and one retry) to candidates in a
+  strict preference order: DNS servers discovered dynamically from Android's
+  active cellular LinkProperties (`ConnectivityManager` + `LinkProperties`, so
+  the SIM/carrier DNS of the data SIM is used, with no hard-coded operator
+  addresses), then reliable public resolvers 8.8.8.8, 8.8.4.4, 1.1.1.1,
+  1.0.0.1, 9.9.9.9, 208.67.222.222 and 4.2.2.1, then any saved/custom fallback.
+  A candidate is selected only after its DNS probe AND real tunnel check both
+  pass; a working SIM/Carrier resolver therefore wins, otherwise the first
+  verified public resolver is used. Resolver liveness uses a neutral A query
+  when the DNS type is AUTO (so a carrier is not rejected merely for refusing
+  an extended QTYPE), and the active data SIM's cellular network is ranked
+  ahead of other cellular networks. The selected resolver and type are saved
+  per profile, and the UI reports both the IP and its source (SIM/Carrier DNS,
+  Public DNS or Manual DNS); that state is cleared on disconnect/error so the
+  Home card never shows a stale resolver. While an automatic SlowDNS tunnel is
+  connecting or connected — including VLESS/VMess/Trojan profiles routed
+  through SlowDNS — a registered cellular `NetworkCallback` watches link/DNS
+  changes and automatically retries detection on a SIM/mobile network change.
+  Manual resolver mode only ever probes the entered resolver chain and reports
+  the failure instead of falling back. DNS Type
+  AUTO probes TXT, NULL, 1F (SVCB), RX (HTTPS), A, AAAA, NS, CNAME, MX and SRV
+  with real tunnel checks and starts `dnstt-client` with the first type that
+  actually carries traffic (the bundled client's own `-type AUTO` is only an
+  alias for SVCB, so the app resolves AUTO itself). "Test resolver & DNS type"
+  shows the chosen resolver, DNS probe time, selected DNS type, tunnel test
+  time and any skipped candidates/failures. TXT, NULL, A, AAAA, NS, CNAME, MX,
+  SRV and 1F (SVCB, QTYPE 64) are sent as `-type <TYPE>` and use real DNS
+  tunnel encoding in the bundled client. `1F` is 1FTunnel's label for SVCB;
+  `.vdns` `recordType` values `SVCB` and `1F` both import. HTTP Custom `RX`
+  maps to QTYPE 65 (`-type HTTPS`, with `HTTPS` also accepted on import), and
+  `VX` maps to QTYPE 64 (`-type SVCB`). Both use the SVCB/HTTPS wire layout
+  with priority 1, root target and key 65280 carrying the payload — verified
+  byte-for-byte against the open-source slowdnsxc server/client (HTTP Custom
+  mode numbers and `qtype` match: RX=65, VX=64). This works only against a
+  server that implements those SVCB/HTTPS records (slowdnsxc does; the stock
+  dnstt-server only answers TXT and NULL). **HTTP Custom HC** is a separate
+  implementation since v1.0.14: the `libhcslowdns.so` client (not the bundled
+  standard dnstt binary) performs the proprietary HC release authentication
+  (`noise/hcauth` certificate/offer bound to the server public key), supports
+  TXT (QTYPE 16, character-string payloads), NULL (QTYPE 10, raw RDATA),
+  FT (QTYPE 48 / DNSKEY RDATA with the HC fixed prefix), RX (HTTPS/QTYPE 65)
+  and VX (SVCB/QTYPE 64, SvcParam key 0xff00 with the HC `01` value prefix),
+  and honours MTU (EDNS UDP payload size, default 1232) and UDP/53.
+  HC `AUTO` probes FT, RX and VX with real HC tunnel checks and selects the fastest working mode (TXT/NULL fallback). In HC
+  mode the editor exposes the HC switch and MTU; HC account cards are
+  auto-detected on import. ST (QTYPE 65296) remains unsupported and is
+  disabled with an explanation; existing profiles/.vdns files carrying it
+  load but connect/probe refuse with a clear error.
 - **SSH** uses password authentication.
 - **VLESS/VMess/Trojan** support TCP and WebSocket with TLS or no TLS. gRPC,
   XHTTP, Reality and Shadowsocks are not exposed in this build.
-- **Traffic** is proxied for IPv4 TCP and DNS (UDP/53 → DNS-over-TCP through the
-  tunnel). Other UDP (e.g. QUIC) is dropped by the data path; apps fall back to
-  TCP. IPv6 is not routed.
+- **Traffic** is proxied for IPv4 TCP and DNS (UDP/53 → persistent DNS-over-TCP
+  through the tunnel, with transaction-id matching and a short bounded-TTL
+  cache). Other UDP (e.g. QUIC) receives an ICMP port-unreachable from the data
+  path so apps fall back to TCP quickly instead of waiting for a silent timeout.
+  IPv6 is not routed.
 - **Check for Updates** reads the latest GitHub Release manifest at
   `https://github.com/rasel0244/bd-all-net/releases/latest/download/latest.json`
   (override for testing with `-PupdateManifestUrl=…`). It compares the manifest
@@ -146,8 +750,500 @@ WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
 
 ## Testing status
 
-- Kotlin compilation and APK packaging: PASS (debug + release).
+- Kotlin compilation and APK packaging: PASS (release). **v1.0.48**
+  release build: `dist/bd-all-net-v1.0.48-release.apk` (34,653,159 bytes,
+  SHA-256 `e18c7b26848369ff3e8ea8eff15e20092e7bc042eadd7e6b785c0c897f74c031`),
+  package `com.bdallnet.vpn`, versionCode 49 / versionName 1.0.48, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d`,
+  `libdnstt.so` `f8238ad3…150efe` and `libxray.so` `d52e809b…44a523`
+  unchanged. SlowDNS HC AUTO probe timeout 10 s and one retry on failure from
+  live FT/RX/VX measurements; no KCP/Xray/Tun2Socks changes (measured no
+  consistent gain). Real Termux live-server HC FT/RX/VX and VLESS/VMess WS TLS
+  measurements recorded in
+  `bd-all-net-evidence/v1.0.48-performance-20261226/`. On-device
+  runtime/TUN/UI validation NOT TESTED / BLOCKED from Termux (no adb/device
+  transport).
+- **v1.0.47**
+  release build: `dist/bd-all-net-v1.0.47-release.apk` (34,652,899 bytes,
+  SHA-256 `3120dcfd4dabc1f20095d1827e5bb8ab080e2c257945c33d35c595fdcff96872`),
+  package `com.bdallnet.vpn`, versionCode 48 / versionName 1.0.47, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d`,
+  `libdnstt.so` `f8238ad3…150efe` and `libxray.so` unchanged. Telegram tab
+  now directly opens `https://t.me/TrickbuzzRaselBD/254` in the Telegram app
+  or fallback browser; old in-app Telegram screen and its buttons/cards
+  removed. Other UI/features unchanged. On-device intent/chooser behavior NOT
+  TESTED from Termux (no adb/device transport).
+- **v1.0.46**
+  release build: `dist/bd-all-net-v1.0.46-release.apk` (34,655,675 bytes,
+  SHA-256 `48691c7cd8e5ac380194f87f564a08e2e8bd0b46a63e73e4e8cb82c8c39c06ce`),
+  package `com.bdallnet.vpn`, versionCode 47 / versionName 1.0.46, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d`,
+  `libdnstt.so` `f8238ad3…150efe` and `libxray.so` unchanged. Top app-bar
+  title auto-fits within available header width (21 sp preserved when it
+  fits) so complete `BD ALL NET` shows on one line without ellipsis; logo
+  colors, icons, other UI and functionality preserved. On-device rendering
+  across screen sizes NOT TESTED from Termux (no adb/device transport).
+- **v1.0.45**
+  release build: `dist/bd-all-net-v1.0.45-release.apk` (34,653,267 bytes,
+  SHA-256 `3df7ade213f88740122f3f43bc0b807198dda1b1626a20e8a6e7f0ce11c8e382`),
+  package `com.bdallnet.vpn`, versionCode 46 / versionName 1.0.45, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d`,
+  `libdnstt.so` `f8238ad3…150efe` and `libxray.so` unchanged. Top app-bar
+  title `BD All Net` uses logo colors (B green, D red, ALL black, NET red)
+  with existing font/size/alignment preserved; all other UI, icons,
+  notifications, launcher icon and VPN core unchanged. On-device visual check
+  NOT TESTED from Termux (no adb/device transport).
+- **v1.0.44**
+  release build: `dist/bd-all-net-v1.0.44-release.apk` (34,653,347 bytes,
+  SHA-256 `dc55d24d4b83fe918fc93815a3be9deebf6d8fa452207859727de66257ea6ce7`),
+  package `com.bdallnet.vpn`, versionCode 45 /
+  versionName 1.0.44, APK Signature Scheme v2 verified with the same signer
+  certificate (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d`,
+  `libdnstt.so` `f8238ad3…150efe` and `libxray.so` unchanged. VPN notification
+  now uses the white monochrome logo status-bar icon and full BD All Net logo
+  large icon; launcher icon, UI, notification behavior and VPN core unchanged.
+  On-device notification appearance NOT TESTED from Termux (no adb/device
+  transport).
+- **v1.0.43**
+  release build: `dist/bd-all-net-v1.0.43-release.apk` (34,598,799 bytes,
+  SHA-256 `9b0bd5b6abff6c97204c057dd1dbf769aa320afba4b404712257961e25774a2c`),
+  package `com.bdallnet.vpn`, versionCode 44 / versionName 1.0.43, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d`,
+  `libdnstt.so` `f8238ad3…150efe` and `libxray.so` unchanged. Launcher icon
+  assets replaced from the supplied logo (legacy and adaptive, white
+  background, centered inside the adaptive safe zone); previous icon assets
+  backed up. No app UI, feature, package or protocol change.
+- **v1.0.42**
+  release build: `dist/bd-all-net-v1.0.42-release.apk` (34,666,943 bytes,
+  SHA-256 `0d7273d61533fb5a9fa79e8dfbbeca6adb4befc3a02b24386d0d054b587983ca`),
+  package `com.bdallnet.vpn`, versionCode 43 / versionName 1.0.42, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d`,
+  `libdnstt.so` `f8238ad3…150efe` and `libxray.so` unchanged. HC AUTO now
+  compares FT/RX/VX with real tunnel probes and selects the fastest working
+  mode (TXT/NULL fallback); Tun2Socks removes per-packet address allocations
+  and one read-buffer copy; real connectivity probing now reports measured
+  ping, jitter and probe loss. No unverified MTU/MSS/TCP/buffer/Xray change.
+  On-device mobile/Wi-Fi before/after throughput, latency, jitter, packet-loss
+  and stability benchmarking NOT TESTED / BLOCKED from Termux (no adb/device
+  transport).
+- **v1.0.41**
+  release build: `dist/bd-all-net-v1.0.41-release.apk` (34,664,939 bytes,
+  SHA-256 `ab875e9c624b482cb0c9c142516754eefb8cef1afc5c5466481ff386bb1f1598`),
+  package `com.bdallnet.vpn`, versionCode 42 / versionName 1.0.41, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d`,
+  `libdnstt.so` `f8238ad3…150efe` and `libxray.so` unchanged. Upload write
+  coalescing in `Tun2Socks` and measured-fastest-first HC AUTO type probing
+  added; Home speed/latency values verified as real TUN bytes and real probe
+  latency. On-device runtime/throughput/latency benchmarking NOT TESTED from
+  Termux (no adb/device transport).
+- **v1.0.40**
+  release build: `dist/bd-all-net-v1.0.40-release.apk` (34,664,931 bytes,
+  SHA-256 `259e91818c13c78148432ca72038293498d03d647289d0df01f1a183533223f5`),
+  package `com.bdallnet.vpn`, versionCode 41 / versionName 1.0.40, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Logs screen now live-streams
+  useful logs until connected, freezes after `Successfully Connected ✅`, and
+  resumes after `Disconnected`. On-device UI verification NOT TESTED from
+  Termux (no adb/device transport).
+- **v1.0.39**
+  release build: `dist/bd-all-net-v1.0.39-release.apk` (34,663,915 bytes,
+  SHA-256 `149b8ffb24578e09b9d4de688eda72eaeeeccfc1bcae9ce48a425bab65e40f0e`),
+  package `com.bdallnet.vpn`, versionCode 40 / versionName 1.0.39, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Logs screen restored useful
+  real-time `TCP connected` / Xray `accepted` / error entries while filtering
+  stream noise, duplicates and internal debug chatter. On-device UI
+  verification NOT TESTED from Termux (no adb/device transport).
+- **v1.0.38**
+  release build: `dist/bd-all-net-v1.0.38-release.apk` (34,661,047 bytes,
+  SHA-256 `d5a5fb56a2f3245a0c8643f4051d4877b64fbd3280f2c62d4b97547869ebc6ca`),
+  package `com.bdallnet.vpn`, versionCode 39 / versionName 1.0.38, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Logs screen now shows only
+  `Successfully Connected ✅` and `Disconnected` status cards. On-device UI
+  verification NOT TESTED from Termux (no adb/device transport).
+- **v1.0.37**
+  release build: `dist/bd-all-net-v1.0.37-release.apk` (34,661,947 bytes,
+  SHA-256 `a5be17ac29ff693939e377b5ec31531e13462cd5673bbf11bdbba161c3b6bdbb`),
+  package `com.bdallnet.vpn`, versionCode 38 / versionName 1.0.37, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Performance, stability,
+  real connectivity verification and bounded auto-reconnect added; compile
+  PASS. On-device runtime/network verification NOT TESTED from Termux (no
+  adb/device transport).
+- **v1.0.36**
+  release build: `dist/bd-all-net-v1.0.36-release.apk` (34,646,571 bytes,
+  SHA-256 `7e689d9aee8f553df9e4a7e6be17ae0cdb30edfa20b5ed702cfa06c3e669bf81`),
+  package `com.bdallnet.vpn`, versionCode 37 / versionName 1.0.36, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Official BD All Net launcher
+  icon added at all densities plus adaptive icon assets.
+  On-device launcher verification not run from Termux.
+- **v1.0.35** release build: `dist/bd-all-net-v1.0.35-release.apk` (34,415,891 bytes,
+  SHA-256 `0fa97971763ab2fd8d125d2b1dce7a902c761edf5ef9d0b8b4dd58d085936c2c`),
+  package `com.bdallnet.vpn`, versionCode 36 / versionName 1.0.35, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Home active-server expiry pill
+  badge added.
+  On-device UI verification not run from Termux.
+- **v1.0.34** release build: `dist/bd-all-net-v1.0.34-release.apk` (34,415,983 bytes,
+  SHA-256 `68d9f598a20285622677934f532175b55a43880d3df1847e58ab418f4745c452`),
+  package `com.bdallnet.vpn`, versionCode 35 / versionName 1.0.34, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Export Config saves/loads the
+  password via Android Keystore-backed AES-GCM storage.
+  On-device Keystore/UI verification not run from Termux.
+- **v1.0.33** release build: `dist/bd-all-net-v1.0.33-release.apk` (34,413,623 bytes,
+  SHA-256 `abac8a0a07b418e3ad9baf23805f23459d1fc30e73f9c113b4892d664d67ac2d`),
+  package `com.bdallnet.vpn`, versionCode 34 / versionName 1.0.33, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Export Config security mode cards
+  reordered only (Password Only Lock above Hardware ID Lock).
+  On-device UI verification not run from Termux.
+- **v1.0.32** release build: `dist/bd-all-net-v1.0.32-release.apk` (34,413,699 bytes,
+  SHA-256 `d5ac66958e0c1b1122275f2182553c12935a375c2cc845171f3135f7c1526301`),
+  package `com.bdallnet.vpn`, versionCode 33 / versionName 1.0.32, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Export Config filename input
+  starts empty; validation/extension/export flow unchanged.
+  On-device UI verification not run from Termux.
+- **v1.0.31** release build: `dist/bd-all-net-v1.0.31-release.apk` (34,414,823 bytes,
+  SHA-256 `d70ac2a28f1727d0ce8b84e3b8c7cb27da4acbd0ffe40078ac72dfd4b4efbe25`),
+  package `com.bdallnet.vpn`, versionCode 32 / versionName 1.0.31, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Logs UI restored with clean
+  green connected card and stream begin/end noise filtering.
+  On-device UI verification not run from Termux.
+- **v1.0.30** release build: `dist/bd-all-net-v1.0.30-release.apk` (34,413,911 bytes,
+  SHA-256 `5771c066e5654ffebf94679a183e1078692395723b7897ed325693f913fd7c9a`),
+  package `com.bdallnet.vpn`, versionCode 31 / versionName 1.0.30, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Repeated `.bd` imports create
+  fresh locked entries; locked entries gain confirmed selected-only deletion.
+  On-device UI verification not run from Termux.
+- **v1.0.29** release build: `dist/bd-all-net-v1.0.29-release.apk` (34,414,943 bytes,
+  SHA-256 `f7c5effeea34d9c7f0e812574116484205c82d447ad41c30a9c11d27605e042d`),
+  package `com.bdallnet.vpn`, versionCode 30 / versionName 1.0.29, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Logs screen now shows only clean
+  connection status and real measured server ping; raw logs hidden.
+  On-device UI/ping verification not run from Termux.
+- **v1.0.28** release build: `dist/bd-all-net-v1.0.28-release.apk` (34,412,803 bytes,
+  SHA-256 `e89bd57221883b32b9eae63a330586e877ef141baa00e159ca7cafeb45d3a16d`),
+  package `com.bdallnet.vpn`, versionCode 29 / versionName 1.0.28, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Export Config now accepts a
+  custom backup file name (default `bd-all-net-backup`, `.bd` appended,
+  invalid/empty names rejected) and passes it to Android's folder picker.
+  On-device UI verification not run from Termux.
+- **v1.0.27** release build: `dist/bd-all-net-v1.0.27-release.apk` (34,412,163 bytes,
+  SHA-256 `49c73d8406285889cec08d38abac70409849a992b3a23ee370be2356efcc7f87`),
+  package `com.bdallnet.vpn`, versionCode 28 / versionName 1.0.27, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Locked `.bd` imports matching an
+  existing unlocked profile now restore as separate full-protection locked
+  entries without overwriting or exposing existing credentials. On-device UI
+  verification not run from Termux.
+- **v1.0.26** release build: `dist/bd-all-net-v1.0.26-release.apk` (34,412,055 bytes,
+  SHA-256 `69aac109d3d023866c1086601d62ed7b53d04c9fef43d38b98d9d3df457c63a6`),
+  package `com.bdallnet.vpn`, versionCode 27 / versionName 1.0.26, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Locked `.bd` files now show only
+  original file name, LOCKED badge, expiry status and lock type; server names
+  and config details hidden; edit/delete actions hidden for locked files.
+  On-device UI verification not run from Termux.
+- **v1.0.25** release build: `dist/bd-all-net-v1.0.25-release.apk` (34,411,579 bytes,
+  SHA-256 `af802d2db86fc5b7119710e445b3ef5ced28b04979a22b58138604c5f3f4fc2f`),
+  package `com.bdallnet.vpn`, versionCode 26 / versionName 1.0.25, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Only the Servers-screen
+  Copy Hardware ID button was removed. On-device UI verification not run from
+  Termux.
+- **v1.0.24** release build: `dist/bd-all-net-v1.0.24-release.apk` (34,411,407 bytes,
+  SHA-256 `69e9e6cf4b7632f823d63e1c5b996b29d95898ab8159a0922eabb2636ad010a3`),
+  package `com.bdallnet.vpn`, versionCode 25 / versionName 1.0.24, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`); bundled `libhcslowdns.so` `289c668f…9da97d` and
+  `libdnstt.so` `f8238ad3…150efe` unchanged. Locked-profile UI/protection
+  implemented; crypto self-test unchanged from v1.0.23. On-device UI/SAF
+  verification not run from Termux.
+- **v1.0.23** release build: `dist/bd-all-net-v1.0.23-release.apk`
+  (34,396,511 bytes,
+  SHA-256 `1091b0f9fbd7667f4b2b6f8e699edf98269ad3f0d5c974e08307fae107b3244a`),
+  package `com.bdallnet.vpn`, versionCode 24 / versionName 1.0.23, APK
+  Signature Scheme v2 verified with the same signer certificate. JCA crypto
+  self-test PASS for Hardware ID Lock and Password Only Lock modes, tamper
+  rejection, legacy v1 compatibility, unique salt/nonce, and no password bytes
+  in file.
+- **v1.0.22** release build: `dist/bd-all-net-v1.0.22-release.apk`
+  (34,377,295 bytes,
+  SHA-256 `f6116243a02aa211576cefdfb79e7543f84d89cc49f40368384ee483e6fdfe94`),
+  package `com.bdallnet.vpn`, versionCode 23 / versionName 1.0.22, APK
+  Signature Scheme v2 verified with the same signer certificate. One-time
+  Telegram welcome screen redesign only.
+- **v1.0.21** release build: `dist/bd-all-net-v1.0.21-release.apk`
+  (34,290,439 bytes,
+  SHA-256 `7a21a2d004668e313de19804ff5bc6e4b023e9e3acf7c2c1e3320c6caa99f0d9`),
+  package `com.bdallnet.vpn`, versionCode 22 / versionName 1.0.21, APK
+  Signature Scheme v2 verified with the same signer certificate. Encrypted
+  `.bd` backup export/import with AES-256-GCM + PBKDF2-HMAC-SHA256; JCA
+  crypto self-test PASS.
+- **v1.0.20** release build: `dist/bd-all-net-v1.0.20-release.apk`
+  (34,276,563 bytes,
+  SHA-256 `c6dc7b71b716b06a5aa94960e453cb321a986a012e03592735ac68ebfd8e4672`),
+  package `com.bdallnet.vpn`, versionCode 21 / versionName 1.0.20, APK
+  Signature Scheme v2 verified with the same signer certificate. One-time
+  Telegram join screen (local completion flag only; no membership
+  verification).
+- **v1.0.19** release build: `dist/bd-all-net-v1.0.19-release.apk`
+  (34,270,051 bytes,
+  SHA-256 `047fbf645798501118ab22a4274e435739da6884d29ce318a77e9c4bfa048fc5`),
+  package `com.bdallnet.vpn`, versionCode 20 / versionName 1.0.19, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`). Home power-button alignment fix only.
+- **v1.0.18** release build: `dist/bd-all-net-v1.0.18-release.apk`
+  (34,269,723 bytes,
+  SHA-256 `ce1d5a35a18668fa816e7828de8e28cf995f15bb4d0acc038d8403f71fb7c306`),
+  package `com.bdallnet.vpn`, versionCode 19 / versionName 1.0.18, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`). Premium UI release:
+- **v1.0.17** SlowDNS AUTO resolver fix:
+  - Automatic resolver probes now discover every non-VPN underlying Android
+    network (cellular SIM/carrier DNS first when the VPN owns the default
+    route, plus Wi-Fi/ethernet) from `ConnectivityManager` +
+    `LinkProperties`, and exclude VPN/TUN networks from both candidates and
+    change detection.
+  - Probe sockets call `VpnService.protect(DatagramSocket)` and are pinned to
+    the selected underlying `Network` with `Network.bindSocket(...)` before
+    sending, so public/carrier DNS checks bypass the VPN interface instead of
+    failing with `ENETUNREACH`.
+  - DNS reachability is tested before selection; public fallbacks are exactly
+    `8.8.8.8`, `8.8.4.4`, `1.1.1.1`, `1.0.0.1`, `9.9.9.9`, each tested
+    individually through the underlying network.
+  - Resolver/nameserver hostnames (including the SlowDNS `server` field) are
+    never sent to Android's system resolver. They are resolved as A/AAAA
+    through reachable bootstrap DNS over the same bound/protected probe
+    socket; the native `dnstt` client only receives IP-literal `-udp`
+    resolvers, preventing DNS routing loops.
+  - Successful resolver, source and network fingerprint are cached per
+    profile; the cache is invalidated/retried on SIM/Wi-Fi/default-network or
+    DNS changes. Logs include the underlying network, transport, resolver
+    source and bootstrap path. No reachable resolver now fails with an
+    explicit "no reachable DNS resolver through the underlying mobile/Wi-Fi
+    network" error instead of reporting Connected.
+  - Source files: `SlowDnsProbe.kt`, `BdVpnService.kt`, `DnsttRunner.kt`;
+    pre-fix backup `bd-all-net-backups/resolver-fix-20261225T160055Z/`.
+  - Real Android-device `VpnService` verification (actual DNS queries and
+    internet traffic through the VPN) is **BLOCKED** on this Termux-only host
+    (no working adb transport to the phone yet; aarch64 `adb` is installed but
+    wireless debugging is not enabled/paired). Termux tests cannot substitute
+    for that device check.
+- **v1.0.16**
+  release build: `dist/bd-all-net-v1.0.16-release.apk` (34,253,951 bytes,
+  SHA-256 `c92c320eb9166c071317f814561b00e424b8bcd058394ba1d012ba897ba104cf`),
+  package `com.bdallnet.vpn`, versionCode 17 / versionName 1.0.16, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`). v1.0.16 deep-optimization/stability release:
+  - HC client (`libhcslowdns.so`, SHA-256
+    `289c668fd11c45e022311a4b1c4b394cc92447d8e4fb8a8507064db8eb9da97d`):
+    fixed a Go 1.23+ timer deadlock in `sendLoop` (`pollTimer.Stop()` false
+    followed by a blocking `<-pollTimer.C`, which could freeze the tunnel under
+    traffic); replaced with a non-blocking drain. Tuning flags `-kcp-snd`,
+    `-kcp-rcv`, `-kcp-nodelay`, `-kcp-interval`, `-kcp-fastresend`,
+    `-poll-limit` are available with the measured-good defaults
+    (3072/256, interval 10 ms, poll limit 16). Real network sweeps during a
+    congested test window were too noisy to justify changing KCP/MTU/poll
+    defaults, so defaults are unchanged. All five modes re-verified live:
+    SSH banner, `api.ipify.org` -> `51.79.140.12`, `example.com` 200
+    (evidence `tb-hc-live-test/e2e-candidate-20261225T153721Z/`).
+  - `DnsForwarder`: a single query timeout no longer tears down a shared
+    DNS-over-TCP connection while other queries are in flight (it cancels only
+    that query and drops the connection only when no queries remain);
+    cache keys normalise EDNS trailing options to the DNSSEC DO bit so
+    different padding/option bytes do not defeat the cache; worker pool 32→64.
+  - `Tun2Socks`: fixed partially overlapping client retransmissions (trim bytes
+    already received instead of parking an undeliverable segment in the
+    out-of-order map); receive-window updates are now sent as space opens
+    (two segments / zero-window reopen) instead of only after half of the
+    512 KiB queue drains, removing multi-second upload stalls on slow tunnels.
+  - On-device Android `VpnService` traffic routing, YouTube/Facebook/browsing
+    and sustained app-level download/upload latency/jitter/loss were NOT
+    TESTED (no Android device/emulator attached); IPv6 remains unrouted.
+    Backup before these edits:
+    `bd-all-net-backups/deep-opt-20261225T151341Z/`.
+- **v1.0.15**
+  release build: `dist/bd-all-net-v1.0.15-release.apk` (34,246,739 bytes,
+  SHA-256 `f13f5b76c19cf4aecac81b1a839d313b7c0553b77ee35a1c445a65bea3d88216`),
+  package `com.bdallnet.vpn`, versionCode 16 / versionName 1.0.15, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`). v1.0.15 performance/data-path release:
+  - Fixed the SOCKS5 CONNECT request length (`7 + host.length`); the previous
+    one-byte-short request made every tunnelled connection fail with
+    `IndexOutOfBoundsException`.
+  - Added `DnsForwarder` (persistent pipelined DNS-over-TCP per resolver,
+    transaction-id matching, bounded-TTL cache, reconnect on failure) wired
+    to UDP/53 in `Tun2Socks`; non-53 UDP now returns ICMP port unreachable so
+    apps fall back to TCP. Live VLESS WS TLS 443 test from Termux: DNS-over-
+    SOCKS baseline was 1,880.8 ms/query with a new connection, 511.7 ms/query
+    sequential on one connection, and 1,509.7 ms total for 12 pipelined
+    queries; `DnsForwarder` did 12 queries in 787 ms (65.6 ms/query) on the
+    warm persistent connection and 2 ms on a cache hit with one SOCKS open.
+  - TCP stack fixes in `Tun2Socks`: client MSS/window-scale parsing, SYN-ACK
+    MSS/WS negotiation, scaled receive window and peer-window flow control,
+    dynamic SRTT/RTO with retransmission backoff, bounded 128 KiB out-of-order
+    buffer, 512 KiB receive queue with window updates, safe half-close and
+    RST cleanup.
+  - Tuned HC client (`libhcslowdns.so`, SHA-256
+    `1e56a35ef743af8b722e77859c5327ecd0dc2536b5259bb42b13b9d8c4002df4`):
+    KCP `SetWindowSize(3072, 256)`, smux `MaxStreamBuffer` 4 MiB,
+    `turbotunnel.QueueSize` 1024, UDP socket buffers 4 MiB. Interleaved A/B
+    vs stock (512 KiB download): download mean gains 1.06–1.23× across
+    TXT/RX/FT/VX/NULL (TXT 33.5→35.5, RX 31.1→36.0, FT 31.8→38.0,
+    VX 23.2→24.8, NULL 28.2→34.7 KB/s); small 8 KiB upload results were
+    mixed/noisy, while the longer 1 MiB/16 KiB run showed larger RX/FT/VX
+    download and upload gains. Final binary re-verified live in all five
+    modes: real SSH banner `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.20`,
+    `https://api.ipify.org` → `51.79.140.12`, `https://example.com/` HTTP 200
+    (evidence `tb-hc-live-test/e2e-final-20261225T143650Z/`,
+    `tb-perf-fix-20261225/hc_ab.tsv`, `hc_pre2.tsv`, `hc_post.tsv`).
+  - Unchanged/baseline VLESS path measured before this release: TLS 443
+    download ~583 KB/s vs NonTLS 80 ~610 KB/s (3 MiB), upload ~52 vs
+    ~58.5 KB/s (200 KiB), raw no-VPN ~851–1053 KB/s down / ~133–147 KB/s up.
+  - On-device Android `VpnService` traffic routing and sustained app-level
+    throughput were NOT TESTED (no Android device/emulator attached); IPv6
+    remains unrouted. Backup before edits:
+    `bd-all-net-backups/perf-fix-20261225T135853Z/`.
+- **v1.0.14**
+  release build: `dist/bd-all-net-v1.0.14-release.apk` (37,542,903 bytes,
+  release build: `dist/bd-all-net-v1.0.14-release.apk` (37,542,903 bytes,
+  SHA-256 `e212d29570e63cc3dc62aa51df61334e03bfbcb0ca47662e3dd02c592067ca16`),
+  package `com.bdallnet.vpn`, versionCode 15 / versionName 1.0.14, APK
+  Signature Scheme v2 verified with the same signer certificate
+  (`acfc3a7c…62d7d`). v1.0.14 adds the separate HTTP Custom HC client
+  (`lib/arm64-v8a/libhcslowdns.so`, SHA-256 `9d2465d8…44122d`), HC mode/MTU
+  in `Profile` + editor + import, HC AUTO probing, SSH banner-first probing
+  through the HC demux, and preserves standard SlowDNS. Live Termux evidence
+  against the production HC server (`51.79.140.12:53`, UDP 53, AUTO, MTU 1232,
+  `slowdns.trickbuzzrasel4.cc.cd`): all five HC modes TXT/NULL/FT/RX/VX
+  reached the real SSH banner, and full Xray VLESS WS TLS 443 through the HC
+  tunnel returned `{"ip":"51.79.140.12"}` from `https://api.ipify.org` and
+  HTTP 200 from `https://example.com/` in every mode (evidence
+  `tb-hc-live-test/e2e-xray-20261225T132131Z/`,
+  `tb-hc-live-test/hc-go-modes-20261225T131230Z/`). On-device `VpnService`
+  traffic routing test was NOT run (no Android device/emulator attached);
+  direct VLESS fixes and v1.0.13 behavior are unchanged. Backup before these
+  edits: `bd-all-net-backups/hc-integration-20261225T131359Z/`.
+- v1.0.13
+  release build: `dist/bd-all-net-v1.0.13-release.apk` (30,661,588 bytes,
+  SHA-256 `e630689e…3fc3b35a`), package `com.bdallnet.vpn`, versionCode 14 /
+  versionName 1.0.13, APK Signature Scheme v2 verified with the same signer
+  certificate (`acfc3a7c…62d7d`). v1.0.13 bundles **Xray-core 26.12.22**
+  (arm64-v8a; flat outbound settings, verified against the TRICKBUZZ server
+  from Termux: VLESS WS TLS 443 with `encryption=none` and VLESS WS NonTLS 80
+  with `encryption=mlkem768x25519plus.native.0rtt.g779vILx6j0nvPVy5UfRPcqfVKI38tXxspVWEjWG5kM`
+  both returned `172.237.72.214` from `api.ipify.org` and `ok` from
+  `/tb-health`). Profiles now persist per-profile `vlessEncryption` (passed to
+  Xray instead of hardcoded `"none"`), the Servers tab has **Paste Link /
+  Account Text** for raw `vless://`/`vmess://`/`trojan://` links and full
+  TRICKBUZZ account cards (WS/TCP with TLS or none; UUID, SNI, WS host/path,
+  encryption preserved; xhttp/Reality links are skipped with an explicit
+  message), the editor exposes VLESS encryption with client-side validation
+  matching Xray's key parser, and SlowDNS HC authentication failures report the
+  proprietary `hcauth` incompatibility instead of a generic timeout. (v1.0.14
+  above supersedes this with the separate HC client; the bundled standard
+  dnstt client still cannot complete HC auth.) On-device `VpnService` traffic test was NOT run (no Android
+  device/emulator attached). Backup before these edits:
+  `bd-all-net-backups/vless-mlkem-20261224T040727Z/`.
+- v1.0.12
+  release build: `dist/bd-all-net-v1.0.12-release.apk` (30,214,700 bytes,
+  SHA-256 `4ac16227…29ce1b91`), package `com.bdallnet.vpn`, versionCode 13 /
+  versionName 1.0.12, APK Signature Scheme v2 verified with the same signer
+  certificate (`acfc3a7c…62d7d`). v1.0.12 finishes the automatic resolver
+  integration: SIM/carrier DNS candidates are ranked with the active data SIM
+  first and other cellular networks after it, AUTO liveness uses a neutral A
+  query while the real tunnel check still verifies the selected record type,
+  network-change retry now also covers VLESS/VMess/Trojan profiles routed
+  through SlowDNS, TLS tunnel probing tolerates IP-literal hosts without SNI,
+  and resolver/type status is cleared on disconnect/error so no stale value
+  remains. Backup before these edits:
+  `bd-all-net-backups/auto-resolver-finish-20261224T033800Z/`.
+  v1.0.11 exposes **SlowDNS** as a selectable
+  protocol for new profiles (label `SlowDNS`, Server IP/host, Nameserver,
+  Public Key, DNS resolver/type, SSH username/password) with real
+  Connect/Disconnect, resolver/type probing and logs; existing protocol
+  choices and profiles are preserved. v1.0.10 added automatic DNS
+  resolver detection improvements: dynamic SIM/Carrier DNS discovery from all
+  cellular `LinkProperties` (`ConnectivityManager.allNetworks` +
+  `getLinkProperties().dnsServers`), strict preference order (SIM/Carrier DNS
+  first, then public 8.8.8.8/8.8.4.4/1.1.1.1/1.0.0.1/9.9.9.9/208.67.222.222/
+  4.2.2.1, then saved/custom fallback), real DNS + real tunnel checks for
+  every candidate, resolver source label (`SIM/Carrier DNS`, `Public DNS`,
+  `Manual DNS`) in logs/UI/selected state, and automatic retry via a cellular
+  `NetworkCallback` when SIM/mobile network/link properties change. Manual
+  resolver mode is unchanged. On-device resolver discovery, real SIM DNS
+  testing, Connect/Disconnect and network-change retry were not run in this
+  Termux environment because no Android device/emulator is attached (BLOCKED
+  for on-device verification; compile/sign/checksums PASS). v1.0.9 added
+  genuine HTTP Custom mapping: `RX` → QTYPE 65 (`-type HTTPS`) and `VX` →
+  QTYPE 64 (`-type SVCB`) using the HTTP Custom-compatible SVCB/HTTPS layout;
+  AUTO probes include RX (HTTPS) alongside SVCB. `FT` (QTYPE 48) and `ST`
+  (QTYPE 65296) remain disabled because the bundled client rejects them.
+  v1.0.8 fixed the Connect/Disconnect lifecycle.
 - Core binaries: Xray 26.11.9 runs and opens its SOCKS inbound; dnstt-client
   starts a session; generated Xray configs pass `xray run -test`.
+- Historical (pre-v1.0.14 standard dnstt client) record-type matrix against a
+  real local `slowdnsxc` server (open source, HTTP Custom SVCB/HTTPS layout)
+  and a TCP banner upstream: TXT, NULL,
+  A, AAAA, NS, CNAME, MX, SRV, SVCB (`-type SVCB`, wire QTYPE 64), HTTPS
+  (`-type HTTPS`, wire QTYPE 65) and AUTO PASS with `SSH-2.0-TESTBANNER`.
+  RX resolves to `-type HTTPS` (QTYPE 65) and VX to `-type SVCB` (QTYPE 64),
+  so both PASS against that server; the raw bundled client rejects literal
+  `-type RX/VX/FT/ST` and numeric `-type 48/65296/64/65/16/10` with
+  `unsupported record type`. Against the `slowdnsxc` server, raw QTYPE 64/65
+  and TXT/NULL answer, while raw QTYPE 48/65296 return NXDOMAIN. The HC
+  proprietary server rejects both the bundled client and `slowdnsxc` with
+  `HC release authentication failed`; HC-auth server compatibility is
+  BLOCKED. The bundled client's own `-type AUTO` is an alias for SVCB, so the
+  app resolves AUTO by probing each supported type and passes the selected
+  explicit type to the client.
+- Verification evidence (local Termux temp dir
+  `/data/data/com.termux/files/usr/tmp/opencode/`): `recordtype-e2e-run1.txt`,
+  `qtype-verify-20261221.txt`, `qtype-capture-20261221.txt`,
+  `sxc-qtype-20261221.txt`, `hc-bundled-https-20261221.txt`,
+  `hc-bundled-svcb-20261221.txt`; APK build logs
+  `bdallnet-build-1.0.9.log`, `bdallnet-build-1.0.10.log`, signature/SHA
+  `bdallnet-1.0.10.sha256`.
+- In-app update pipeline against the live GitHub Release `v1.0.6` (from
+  installed v1.0.5, versionCode 6): PASS 28/28 - manifest HTTPS fetch reports
+  1.0.6/7 with the v1.0.6 APK URL, downloaded APK is 30,192,112 bytes and its
+  SHA-256 matches the manifest (`c06ea3f8…37f3c`), package is
+  `com.bdallnet.vpn`, versionCode 7 > 6, signature verifies (APK Signature
+  Scheme v2), and the signing certificate matches v1.0.5
+  (`acfc3a7c…62d7d`). On-device tapping through Android's package installer
+  was not executed in this Termux environment; existing app data is preserved
+  by an in-place signed APK update.
 - On-device end-to-end tunnel tests (requires a live VLESS/VMess/Trojan/SSH/
   SlowDNS server and a physical arm64 device): not run in this environment.

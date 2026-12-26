@@ -1,0 +1,295 @@
+package com.bdallnet.vpn.net
+
+import java.io.IOException
+import java.io.InputStream
+import java.net.SocketTimeoutException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Real internet connectivity check carried through the active VPN tunnel.
+ *
+ * Requests are sent through the same [ProxyConnector] every other flow uses
+ * (Xray SOCKS5, SSH direct-tcpip, ...), so a success is an end-to-end proof
+ * that the tunnel can carry real traffic. Only the fixed list of Android /
+ * Google / Cloudflare generate_204 endpoints is ever contacted, in order, with
+ * automatic fallback to the next endpoint on failure.
+ */
+object ConnectivityChecker {
+
+    data class Endpoint(
+        val url: String,
+        val host: String,
+        val path: String,
+        val expectedStatus: String,
+        val accept: (Int) -> Boolean
+    )
+
+    private val GENERATE_204: (Int) -> Boolean = { it == 204 }
+    private val CLOUDFLARE_ROOT: (Int) -> Boolean = { it in 200..399 }
+
+    /** A single endpoint must not stall the whole fallback chain. */
+    private const val PER_ENDPOINT_TIMEOUT_MS = 6_500L
+
+    private val pool = Executors.newCachedThreadPool { r ->
+        Thread(r, "connectivity-check").apply { isDaemon = true }
+    }
+
+    val endpoints: List<Endpoint> = listOf(
+        Endpoint(
+            "http://connectivitycheck.gstatic.com/generate_204",
+            "connectivitycheck.gstatic.com",
+            "/generate_204",
+            "HTTP 204",
+            GENERATE_204
+        ),
+        Endpoint(
+            "http://www.gstatic.com/generate_204",
+            "www.gstatic.com",
+            "/generate_204",
+            "HTTP 204",
+            GENERATE_204
+        ),
+        Endpoint(
+            "http://www.google.com/generate_204",
+            "www.google.com",
+            "/generate_204",
+            "HTTP 204",
+            GENERATE_204
+        ),
+        Endpoint(
+            "http://clients3.google.com/generate_204",
+            "clients3.google.com",
+            "/generate_204",
+            "HTTP 204",
+            GENERATE_204
+        ),
+        Endpoint(
+            "http://connectivitycheck.android.com/generate_204",
+            "connectivitycheck.android.com",
+            "/generate_204",
+            "HTTP 204",
+            GENERATE_204
+        ),
+        Endpoint(
+            "http://play.googleapis.com/generate_204",
+            "play.googleapis.com",
+            "/generate_204",
+            "HTTP 204",
+            GENERATE_204
+        ),
+        Endpoint(
+            "http://cp.cloudflare.com/generate_204",
+            "cp.cloudflare.com",
+            "/generate_204",
+            "HTTP 204",
+            GENERATE_204
+        ),
+        Endpoint(
+            "http://cp.cloudflare.com/",
+            "cp.cloudflare.com",
+            "/",
+            "HTTP 2xx/3xx",
+            CLOUDFLARE_ROOT
+        )
+    )
+
+    data class Result(
+        val online: Boolean,
+        val endpoint: String = "",
+        val statusCode: Int = 0,
+        val latencyMs: Long = 0,
+        val detail: String = "",
+        val attempts: List<String> = emptyList(),
+        /** Mean absolute difference between consecutive real probe RTTs. */
+        val jitterMs: Long = 0,
+        /** Failed real HTTP probes / attempted probes on the working endpoint. */
+        val probeLossPct: Int = 0,
+        /** Number of real probe attempts used for latency/jitter/loss. */
+        val probes: Int = 1
+    )
+
+    private data class Attempt(
+        val status: Int,
+        val statusLine: String,
+        val latencyMs: Long,
+        val failure: String = ""
+    )
+
+    /**
+     * Try the configured endpoints in order until one answers with the
+     * expected status. [overallTimeoutMs] bounds the total time spent across
+     * endpoints; a slow endpoint is abandoned and the next one is tried.
+     */
+    fun check(
+        connector: ProxyConnector,
+        overallTimeoutMs: Long = 20_000,
+        probes: Int = 3,
+        isCancelled: () -> Boolean = { false }
+    ): Result {
+        val started = System.currentTimeMillis()
+        val deadline = started + overallTimeoutMs.coerceAtLeast(2_000)
+        val attempts = ArrayList<String>(endpoints.size)
+        for (endpoint in endpoints) {
+            if (isCancelled()) {
+                return Result(false, detail = "Connectivity check cancelled", attempts = attempts)
+            }
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining < 500) break
+            val attemptTimeout = minOf(PER_ENDPOINT_TIMEOUT_MS, remaining).coerceAtLeast(500)
+            val attempt = runAttempt(connector, endpoint, attemptTimeout, isCancelled)
+            if (isCancelled()) {
+                return Result(false, detail = "Connectivity check cancelled", attempts = attempts)
+            }
+            if (attempt.status > 0 && endpoint.accept(attempt.status)) {
+                // Take up to two more real probes to the same already-working
+                // endpoint when time allows, so ping, jitter and probe loss are
+                // measured rather than estimated. Never used as speed data.
+                val latencies = ArrayList<Long>(3)
+                latencies += attempt.latencyMs
+                var totalProbes = 1
+                var failedProbes = 0
+                while (totalProbes < probes.coerceIn(1, 3) && !isCancelled()) {
+                    val left = deadline - System.currentTimeMillis()
+                    if (left < 1_500L) break
+                    val extraTimeout = minOf(PER_ENDPOINT_TIMEOUT_MS, left - 200L)
+                        .coerceAtLeast(500L)
+                    val extra = runAttempt(connector, endpoint, extraTimeout, isCancelled)
+                    totalProbes++
+                    if (extra.status > 0 && endpoint.accept(extra.status)) {
+                        latencies += extra.latencyMs
+                    } else {
+                        failedProbes++
+                    }
+                }
+                val average = latencies.average().toLong().coerceAtLeast(1L)
+                var jitterSum = 0L
+                for (i in 1 until latencies.size) {
+                    jitterSum += kotlin.math.abs(latencies[i] - latencies[i - 1])
+                }
+                val jitter = if (latencies.size > 1) jitterSum / (latencies.size - 1) else 0L
+                val lossPct = ((failedProbes.toLong() * 100L + totalProbes / 2L) / totalProbes).toInt()
+                val detail = "HTTP ${attempt.status} from ${endpoint.host} in $average ms" +
+                    if (totalProbes > 1) {
+                        " (jitter $jitter ms, probe loss $lossPct% of $totalProbes probes)"
+                    } else ""
+                return Result(
+                    online = true,
+                    endpoint = endpoint.url,
+                    statusCode = attempt.status,
+                    latencyMs = average,
+                    detail = detail,
+                    attempts = attempts + detail,
+                    jitterMs = jitter,
+                    probeLossPct = lossPct,
+                    probes = totalProbes
+                )
+            }
+            if (attempt.failure.isNotBlank()) {
+                attempts += "${endpoint.url}: ${attempt.failure}"
+            } else {
+                attempts += "${endpoint.url}: unexpected status '${attempt.statusLine.take(80)}'"
+            }
+        }
+        val elapsed = System.currentTimeMillis() - started
+        val last = attempts.lastOrNull() ?: "no connectivity endpoint was attempted"
+        return Result(
+            online = false,
+            latencyMs = elapsed,
+            detail = "no endpoint responded correctly in $elapsed ms ($last)",
+            attempts = attempts
+        )
+    }
+
+    /** One bounded real HTTP request through the tunnel. */
+    private fun runAttempt(
+        connector: ProxyConnector,
+        endpoint: Endpoint,
+        attemptTimeout: Long,
+        isCancelled: () -> Boolean
+    ): Attempt {
+        val abandoned = AtomicBoolean(false)
+        val duplexRef = AtomicReference<Duplex?>()
+        val future = pool.submit<Attempt> {
+            var duplex: Duplex? = null
+            val attemptStarted = System.nanoTime()
+            try {
+                duplex = connector.openTcp(endpoint.host, 80, attemptTimeout.toInt())
+                duplexRef.set(duplex)
+                if (abandoned.get() || isCancelled()) {
+                    return@submit Attempt(0, "", 0, "cancelled")
+                }
+                val out = duplex.output
+                val request = buildString {
+                    append("GET ")
+                    append(endpoint.path)
+                    append(" HTTP/1.1\r\nHost: ")
+                    append(endpoint.host)
+                    append("\r\nUser-Agent: BDAllNet-Connectivity/1.0\r\n")
+                    append("Accept: */*\r\nConnection: close\r\n\r\n")
+                }.toByteArray(Charsets.US_ASCII)
+                out.write(request)
+                out.flush()
+                val statusLine = readLine(duplex.input, 4096)
+                val status = parseStatus(statusLine)
+                val latency = ((System.nanoTime() - attemptStarted) / 1_000_000L)
+                    .coerceAtLeast(1L)
+                if (status <= 0) {
+                    Attempt(0, statusLine, latency, "unexpected reply '${statusLine.take(80)}'")
+                } else {
+                    Attempt(status, statusLine, latency)
+                }
+            } catch (t: Throwable) {
+                val reason = when (t) {
+                    is SocketTimeoutException -> "timeout"
+                    is IOException -> t.message ?: "I/O error"
+                    else -> t.message ?: t.javaClass.simpleName
+                }
+                Attempt(0, "", 0, reason)
+            } finally {
+                runCatching { duplex?.close() }
+            }
+        }
+        return try {
+            future.get(attemptTimeout + 150L, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            abandoned.set(true)
+            future.cancel(true)
+            runCatching { duplexRef.get()?.close() }
+            Attempt(0, "", 0, "timeout")
+        } catch (t: ExecutionException) {
+            val cause = t.cause ?: t
+            Attempt(0, "", 0, cause.message ?: cause.javaClass.simpleName)
+        } catch (_: InterruptedException) {
+            abandoned.set(true)
+            future.cancel(true)
+            runCatching { duplexRef.get()?.close() }
+            Thread.currentThread().interrupt()
+            Attempt(0, "", 0, "interrupted")
+        }
+    }
+
+    private fun readLine(input: InputStream, limit: Int): String {
+        val bytes = ArrayList<Byte>(minOf(limit, 256))
+        while (bytes.size < limit) {
+            val b = input.read()
+            if (b < 0) break
+            if (b == '\n'.code) break
+            if (b == '\r'.code) continue
+            bytes += b.toByte()
+        }
+        val arr = ByteArray(bytes.size) { bytes[it] }
+        return String(arr, Charsets.US_ASCII).trim()
+    }
+
+    private fun parseStatus(line: String): Int {
+        val parts = line.split(' ')
+        if (parts.size < 2) return 0
+        if (!parts[0].startsWith("HTTP/")) return 0
+        return parts[1].toIntOrNull() ?: 0
+    }
+}

@@ -26,6 +26,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,15 +42,117 @@ import com.bdallnet.vpn.data.LogLine
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.ui.theme.BdColors
 import com.bdallnet.vpn.util.Fmt
+import com.bdallnet.vpn.vpn.VpnPhase
+import com.bdallnet.vpn.vpn.VpnStatus
+
+private val ConnectedGreen = Color(0xFF1B9C4B)
+private val ConnectedGreenText = Color(0xFF167A3A)
+private val ConnectedGreenTime = Color(0xFF4E7D5D)
+private val ConnectedGreenCard = Color(0xFFE9F9EF)
+
+/**
+ * Repetitive/internal stream lifecycle lines emitted by the bundled DNSTT/HC
+ * client (for example "begin stream 0a1b2c3d:12", "end stream ...", stream
+ * copy/session chatter). These are hidden from the Logs screen only.
+ */
+private val StreamLifecycleNoise = Regex(
+    "(?i)(" +
+        "\\b(?:begin|end)\\s+stream\\b" +
+        "|\\bstream\\s+[0-9a-f]{1,8}:\\d+\\s+copy\\s+(?:local|stream)\\b" +
+        "|\\b(?:begin|end)\\s+session\\b" +
+        ")"
+)
+
+private sealed interface LogEntry {
+    val time: Long
+
+    data class Text(val line: LogLine) : LogEntry {
+        override val time: Long get() = line.time
+    }
+
+    data class Connected(override val time: Long) : LogEntry
+    data class Disconnected(override val time: Long) : LogEntry
+}
+
+private fun isRedundantDisconnectText(line: LogLine): Boolean {
+    if (line.level != LogLine.Level.INFO) return false
+    val text = line.message.trim()
+    return text.equals("Disconnected", ignoreCase = true) ||
+        text.startsWith("Disconnected (", ignoreCase = true)
+}
 
 @Composable
 fun LogsScreen() {
     val lines by LogStore.lines.collectAsState()
+    val phase by VpnStatus.phase.collectAsState()
+    val sessionStart by VpnStatus.sessionStart.collectAsState()
     val listState = rememberLazyListState()
+    val timeline = remember { mutableStateListOf<LogEntry>() }
+    var lastSeenLine by remember { mutableStateOf<LogLine?>(null) }
+    var lastRuntimeKey by remember { mutableStateOf<String?>(null) }
+    var previousPhase by remember { mutableStateOf<VpnPhase?>(null) }
+    var handledSessionStart by remember { mutableStateOf<Long?>(null) }
 
-    LaunchedEffect(lines.size) {
-        if (lines.isNotEmpty()) {
-            listState.animateScrollToItem(lines.size - 1)
+    LaunchedEffect(phase, sessionStart, lines) {
+        val newLines: List<LogLine>
+        val priorLast = lastSeenLine
+        if (lines.isEmpty()) {
+            newLines = emptyList()
+            lastSeenLine = null
+        } else {
+            val lastIndex = if (priorLast == null) -1 else lines.indexOfLast { it === priorLast }
+            newLines = when {
+                lastIndex >= 0 -> lines.subList(lastIndex + 1, lines.size)
+                priorLast != null -> lines.filter { it.time > priorLast.time }
+                else -> lines
+            }
+            lastSeenLine = lines.last()
+        }
+
+        fun appendUseful(candidates: List<LogLine>) {
+            for (line in candidates) {
+                if (line.message.isBlank()) continue
+                if (StreamLifecycleNoise.containsMatchIn(line.message)) continue
+                if (isRedundantDisconnectText(line)) continue
+                val key = "${line.level}:${line.message}"
+                if (key == lastRuntimeKey) continue
+                lastRuntimeKey = key
+                timeline.add(LogEntry.Text(line))
+            }
+        }
+
+        val previous = previousPhase
+        when (phase) {
+            VpnPhase.CONNECTED -> {
+                // Keep earlier useful logs, append the connected marker as the
+                // final entry, and ignore any runtime logs produced afterwards.
+                if (sessionStart > 0L && handledSessionStart != sessionStart) {
+                    appendUseful(newLines.filter { it.time <= sessionStart })
+                    timeline.add(LogEntry.Connected(sessionStart))
+                    lastRuntimeKey = null
+                    handledSessionStart = sessionStart
+                }
+            }
+            VpnPhase.DISCONNECTING -> Unit
+            VpnPhase.DISCONNECTED -> {
+                if (previous != null && previous != VpnPhase.DISCONNECTED) {
+                    // Drop connected/teardown chatter and append the marker.
+                    if (timeline.lastOrNull() !is LogEntry.Disconnected) {
+                        timeline.add(LogEntry.Disconnected(System.currentTimeMillis()))
+                        lastRuntimeKey = null
+                    }
+                } else {
+                    appendUseful(newLines)
+                }
+            }
+            VpnPhase.CONNECTING, VpnPhase.ERROR -> appendUseful(newLines)
+        }
+        previousPhase = phase
+    }
+
+    LaunchedEffect(timeline.size) {
+        if (timeline.isNotEmpty()) {
+            listState.animateScrollToItem(timeline.size - 1)
         }
     }
 
@@ -54,7 +160,17 @@ fun LogsScreen() {
         AppHeader(
             title = "Logs",
             trailing = {
-                IconButton(onClick = { LogStore.clear() }) {
+                IconButton(onClick = {
+                    LogStore.clear()
+                    timeline.clear()
+                    lastSeenLine = null
+                    lastRuntimeKey = null
+                    handledSessionStart = if (phase == VpnPhase.CONNECTED && sessionStart > 0L) {
+                        sessionStart
+                    } else {
+                        null
+                    }
+                }) {
                     Icon(
                         Icons.Outlined.DeleteOutline,
                         contentDescription = "Clear logs",
@@ -63,7 +179,7 @@ fun LogsScreen() {
                 }
             }
         )
-        if (lines.isEmpty()) {
+        if (timeline.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     IconBubble(Icons.Outlined.Terminal, size = 62)
@@ -83,9 +199,87 @@ fun LogsScreen() {
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                items(lines) { line -> LogRow(line) }
+                items(timeline) { entry ->
+                    when (entry) {
+                        is LogEntry.Text -> LogRow(entry.line)
+                        is LogEntry.Connected -> ConnectedLogCard(entry.time)
+                        is LogEntry.Disconnected -> DisconnectedLogCard(entry.time)
+                    }
+                }
                 item { Spacer(Modifier.height(12.dp)) }
             }
+        }
+    }
+}
+
+@Composable
+private fun ConnectedLogCard(time: Long) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(ConnectedGreenCard)
+            .padding(horizontal = 12.dp, vertical = 9.dp)
+    ) {
+        Box(
+            Modifier
+                .width(3.dp)
+                .height(30.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(ConnectedGreen)
+        )
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text(
+                text = Fmt.time(time),
+                fontSize = 10.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = ConnectedGreenTime
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "Successfully Connected ✅",
+                fontSize = 12.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = ConnectedGreenText
+            )
+        }
+    }
+}
+
+@Composable
+private fun DisconnectedLogCard(time: Long) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(BdColors.Card)
+            .padding(horizontal = 12.dp, vertical = 9.dp)
+    ) {
+        Box(
+            Modifier
+                .width(3.dp)
+                .height(30.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(BdColors.Teal)
+        )
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text(
+                text = Fmt.time(time),
+                fontSize = 10.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = BdColors.Muted
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "Disconnected",
+                fontSize = 12.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = BdColors.Ink
+            )
         }
     }
 }

@@ -276,11 +276,14 @@ object VdnsImporter {
         if (protocol.usesXray && tls && sni.isBlank()) {
             throw VdnsException("TLS requires an SNI server name")
         }
-        if (protocol == Protocol.VMESS) {
-            val vmessSecurity = o.str("security").lowercase(Locale.ROOT).ifBlank { "auto" }
-            if (vmessSecurity !in VMESS_SECURITY) {
-                throw VdnsException("unsupported VMess security '$vmessSecurity'")
+        val vmessSecurity = if (protocol == Protocol.VMESS) {
+            val parsedSecurity = o.str("security").lowercase(Locale.ROOT).ifBlank { "auto" }
+            if (parsedSecurity !in VMESS_SECURITY) {
+                throw VdnsException("unsupported VMess security '$parsedSecurity'")
             }
+            parsedSecurity
+        } else {
+            "auto"
         }
 
         val nsDomain = o.str("nsDomain").trim().trimEnd('.').lowercase(Locale.ROOT)
@@ -305,6 +308,10 @@ object VdnsImporter {
         var resolverMode = ResolverMode.AUTO
         var resolver = ""
         var dnsType = DnsType.AUTO
+        var hcMode = o.bool("hcMode", false) || o.bool("hc", false) ||
+            o.str("backend").equals("hc", ignoreCase = true) ||
+            o.str("slowdnsBackend").equals("hc", ignoreCase = true)
+        var mtu = 1232
         if (hasTunnel) {
             val transport = o.str("dnsTransport").uppercase(Locale.ROOT)
             if (transport.isNotBlank() && transport != "UDP") {
@@ -332,25 +339,15 @@ object VdnsImporter {
             }
 
             val recordRaw = o.str("recordType").uppercase(Locale.ROOT).ifBlank { "AUTO" }
-            dnsType = when (recordRaw) {
-                "AUTO" -> DnsType.AUTO
-                "TXT" -> DnsType.TXT
-                "DNSTT" -> DnsType.DNSTT
-                else -> {
-                    val known = DnsType.entries.firstOrNull { it.name.equals(recordRaw, ignoreCase = true) }
-                    if (known != null) {
-                        throw VdnsException(
-                            "DNS record type ${known.label} is not supported by this app (supported: AUTO, TXT)"
-                        )
-                    }
-                    throw VdnsException("unknown DNS record type '$recordRaw'")
-                }
-            }
+            dnsType = DnsType.parseExact(recordRaw)
+                ?: throw VdnsException("unknown DNS record type '$recordRaw'")
 
-            val mtu = o.int("mtu", 0)
-            if (mtu != 0 && mtu !in 512..1500) {
-                throw VdnsException("invalid MTU $mtu (expected 512-1500)")
+            val mtuRaw = o.int("mtu", 0)
+            if (mtuRaw != 0 && mtuRaw !in 512..4096) {
+                throw VdnsException("invalid MTU $mtuRaw (expected 512-4096)")
             }
+            if (mtuRaw != 0) mtu = mtuRaw
+            if (dnsType == DnsType.FT) hcMode = true
             val tunnelCount = o.int("tunnelCount", 1)
             if (tunnelCount !in 1..32) throw VdnsException("invalid tunnelCount $tunnelCount")
             if (tunnelCount > 1) {
@@ -363,6 +360,10 @@ object VdnsImporter {
             throw VdnsException("the configuration has expired")
         }
 
+        val vlessEncryption = if (protocol == Protocol.VLESS) {
+            o.str("encryption").ifBlank { o.str("vlessEncryption") }.ifBlank { "none" }
+        } else "none"
+
         return Profile(
             name = name,
             protocol = protocol,
@@ -370,17 +371,21 @@ object VdnsImporter {
             port = port,
             uuid = if (protocol == Protocol.VLESS || protocol == Protocol.VMESS) uuid else "",
             password = password,
+            vlessEncryption = vlessEncryption,
             username = username,
             security = if (tls) "tls" else "none",
             sni = sni,
             wsPath = wsPath,
             wsHost = sni,
             alterId = alterId,
+            vmessSecurity = vmessSecurity,
             dnsDomain = nsDomain,
             publicKey = publicKey,
             resolverMode = resolverMode,
             resolver = resolver,
             dnsType = dnsType,
+            hcMode = hcMode,
+            mtu = mtu,
             expiresAt = expiresAt,
             remark = "Imported from $fileName"
         )
@@ -441,6 +446,7 @@ object VdnsImporter {
         profile.uuid.trim().lowercase(Locale.ROOT),
         profile.username.trim(),
         profile.password,
+        profile.vlessEncryption.trim(),
         profile.security.trim().lowercase(Locale.ROOT),
         profile.sni.trim().lowercase(Locale.ROOT),
         profile.wsPath.trim(),

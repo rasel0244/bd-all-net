@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.bdallnet.vpn.data.ProfileRepository
 import com.bdallnet.vpn.ui.AppRoot
+import com.bdallnet.vpn.ui.TelegramJoinScreen
 import com.bdallnet.vpn.ui.theme.BdTheme
 import java.util.Locale
 
@@ -25,26 +26,46 @@ class MainActivity : ComponentActivity() {
 
     /** A .vdns URI received through ACTION_VIEW, consumed by AppRoot. */
     private var pendingImportUri by mutableStateOf<Uri?>(null)
+    private var telegramJoinCompleted by mutableStateOf(false)
+
+    private val joinPrefs by lazy {
+        getSharedPreferences(JOIN_PREFS, MODE_PRIVATE)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ProfileRepository.load()
         if (savedInstanceState == null) handleImportIntent(intent)
 
+        telegramJoinCompleted = joinPrefs.getBoolean(KEY_JOIN_COMPLETED, false)
+        if (telegramJoinCompleted) maybeRequestNotificationPermission()
+
+        setContent {
+            BdTheme {
+                if (telegramJoinCompleted) {
+                    AppRoot(
+                        incomingImportUri = pendingImportUri,
+                        onIncomingImportHandled = { pendingImportUri = null }
+                    )
+                } else {
+                    TelegramJoinScreen(
+                        onContinue = {
+                            joinPrefs.edit().putBoolean(KEY_JOIN_COMPLETED, true).apply()
+                            telegramJoinCompleted = true
+                            maybeRequestNotificationPermission()
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun maybeRequestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-
-        setContent {
-            BdTheme {
-                AppRoot(
-                    incomingImportUri = pendingImportUri,
-                    onIncomingImportHandled = { pendingImportUri = null }
-                )
-            }
         }
     }
 
@@ -65,5 +86,10 @@ class MainActivity : ComponentActivity() {
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
         if (scheme != "content" && scheme != "file") return
         pendingImportUri = uri
+    }
+
+    companion object {
+        private const val JOIN_PREFS = "bdallnet_onboarding"
+        private const val KEY_JOIN_COMPLETED = "telegram_join_completed"
     }
 }

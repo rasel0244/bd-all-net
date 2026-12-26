@@ -1,12 +1,13 @@
 package com.bdallnet.vpn.vpn
 
+import android.os.ParcelFileDescriptor
 import com.bdallnet.vpn.net.Duplex
 import com.bdallnet.vpn.net.ProxyConnector
-import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.ArrayDeque
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -26,12 +27,13 @@ import kotlin.random.Random
  * traffic or timing anywhere in this class.
  */
 class Tun2Socks(
-    tunFd: FileDescriptor,
+    private val tun: ParcelFileDescriptor,
     private val mtu: Int,
     private val connector: ProxyConnector,
     private val onUpload: (Long) -> Unit,
     private val onDownload: (Long) -> Unit,
-    private val log: (String) -> Unit
+    private val log: (String) -> Unit,
+    dnsTimeoutMs: Long = 6_000L
 ) {
 
     private companion object {
@@ -44,16 +46,34 @@ class Tun2Socks(
         const val FLAG_PSH = 0x08
         const val FLAG_ACK = 0x10
 
-        const val MSS = 1400
         const val SEQ_MASK = 0xFFFFFFFFL
+        // Scale the advertised receive window for high-BDP mobile links while
+        // keeping real memory bounded by the receive queue itself.
+        const val OUR_WSCALE = 6            // 64 KiB * 64 = 4 MiB scaled window
+        const val MAX_RECV_QUEUE = 1024 * 1024
+        const val MAX_IN_FLIGHT = 4 * 1024 * 1024
+        const val OOO_LIMIT = 256 * 1024
     }
 
-    private val tunIn = FileInputStream(tunFd)
-    private val tunOut = FileOutputStream(tunFd)
+    private val mss = (mtu - 40).coerceIn(536, 1400)
+    private val dnsForwarder: DnsForwarder by lazy {
+        DnsForwarder(
+            opener = { host, port -> openStream(host, port) },
+            log = log,
+            timeoutMs = dnsTimeoutMs
+        )
+    }
+
+    private val tunIn = FileInputStream(tun.fileDescriptor)
+    private val tunOut = FileOutputStream(tun.fileDescriptor)
     private val writeLock = Any()
 
     private val running = AtomicBoolean(false)
     private val sessions = ConcurrentHashMap<TcpKey, TcpSession>()
+    private val threads: MutableSet<Thread> =
+        Collections.newSetFromMap(ConcurrentHashMap<Thread, Boolean>())
+    private val openStreams: MutableSet<Duplex> =
+        Collections.newSetFromMap(ConcurrentHashMap<Duplex, Boolean>())
     private val ipId = AtomicInteger(Random.nextInt(1, 65000))
 
     @Volatile private var reader: Thread? = null
@@ -61,17 +81,68 @@ class Tun2Socks(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        reader = Thread({ readLoop() }, "tun-read").apply { isDaemon = true; start() }
-        timer = Thread({ timerLoop() }, "tun-timer").apply { isDaemon = true; start() }
-        log("Tunnel data path started (mtu=$mtu, mss=$MSS)")
+        reader = spawn("tun-read") { readLoop() }
+        timer = spawn("tun-timer") { timerLoop() }
+        log("Tunnel data path started (mtu=$mtu, mss=$mss, wscale=$OUR_WSCALE)")
     }
+
+    /** True while the TUN read loop is alive; a dead loop means no traffic can flow. */
+    fun isHealthy(): Boolean = running.get() && reader?.isAlive == true
 
     fun stop() {
         running.set(false)
         sessions.values.forEach { runCatching { it.closeNow() } }
         sessions.clear()
-        runCatching { tunIn.close() }
-        runCatching { tunOut.close() }
+        val streams = openStreams.toList()
+        openStreams.clear()
+        streams.forEach { runCatching { it.close() } }
+        runCatching { dnsForwarder.close() }
+        // Closing the VPN descriptor tears down the system VPN interface and
+        // unblocks the data path; never leave it open on disconnect.
+        runCatching { tun.close() }
+        val snapshot = threads.toList()
+        val deadline = System.currentTimeMillis() + 2500
+        for (t in snapshot) {
+            if (t === Thread.currentThread()) continue
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0) break
+            runCatching { t.join(remaining) }
+            if (t.isAlive) runCatching { t.interrupt() }
+        }
+    }
+
+    private fun spawn(name: String, block: () -> Unit): Thread? {
+        if (!running.get()) return null
+        val t = Thread({
+            try {
+                block()
+            } finally {
+                threads.remove(Thread.currentThread())
+            }
+        }, name).apply { isDaemon = true }
+        threads.add(t)
+        if (!running.get()) {
+            threads.remove(t)
+            return null
+        }
+        t.start()
+        return t
+    }
+
+    private fun openStream(host: String, port: Int): Duplex {
+        val raw = connector.openTcp(host, port)
+        lateinit var wrapper: Duplex
+        wrapper = Duplex(raw.input, raw.output) {
+            openStreams.remove(wrapper)
+            runCatching { raw.close() }
+        }
+        openStreams.add(wrapper)
+        if (!running.get()) {
+            openStreams.remove(wrapper)
+            wrapper.close()
+            throw IOException("Tunnel is stopped")
+        }
+        return wrapper
     }
 
     // ------------------------------------------------------------------ input
@@ -87,6 +158,9 @@ class Tun2Socks(
                 break
             }
             if (n <= 0) continue
+            // Actual TUN interface counter: every IPv4 packet read from the
+            // TUN device is upload traffic, exactly once at this boundary.
+            // This covers all protocols passing through the VPN interface.
             onUpload(n.toLong())
             try {
                 handlePacket(buffer, n)
@@ -98,6 +172,7 @@ class Tun2Socks(
     }
 
     private fun handlePacket(p: ByteArray, length: Int) {
+        if (!running.get()) return
         if (length < 20) return
         if (((p[0].toInt() shr 4) and 0x0F) != 4) return
         val ihl = (p[0].toInt() and 0x0F) * 4
@@ -105,12 +180,12 @@ class Tun2Socks(
         val total = u16(p, 2)
         if (total < ihl || total > length) return
         val proto = p[9].toInt() and 0xFF
-        val src = p.copyOfRange(12, 16)
-        val dst = p.copyOfRange(16, 20)
 
+        // Keep the read buffer reusable: only create address arrays when a
+        // session is actually created or a UDP/ICMP packet needs them.
         when (proto) {
-            PROTO_TCP -> handleTcp(p, ihl, total, src, dst)
-            PROTO_UDP -> handleUdp(p, ihl, total, src, dst)
+            PROTO_TCP -> handleTcp(p, ihl, total, 12, 16)
+            PROTO_UDP -> handleUdp(p, ihl, total, 12, 16)
         }
     }
 
@@ -118,8 +193,8 @@ class Tun2Socks(
         p: ByteArray,
         ihl: Int,
         total: Int,
-        srcIp: ByteArray,
-        dstIp: ByteArray
+        srcOff: Int,
+        dstOff: Int
     ) {
         val srcPort = u16(p, ihl)
         val dstPort = u16(p, ihl + 2)
@@ -133,7 +208,8 @@ class Tun2Socks(
         if (payloadStart > total) return
         val payloadLen = total - payloadStart
 
-        val key = TcpKey(ipInt(srcIp), srcPort, ipInt(dstIp), dstPort)
+        val clientOpts = parseTcpOptions(p, ihl + 20, ihl + dataOffset)
+        val key = TcpKey(ipInt(p, srcOff), srcPort, ipInt(p, dstOff), dstPort)
         val now = System.currentTimeMillis()
 
         if (flags and FLAG_RST != 0) {
@@ -144,7 +220,9 @@ class Tun2Socks(
         val existing = sessions[key]
         if (flags and FLAG_SYN != 0) {
             if (existing == null) {
-                val session = TcpSession(key, srcIp, srcPort, dstIp, dstPort, seq, window)
+                val srcIp = p.copyOfRange(srcOff, srcOff + 4)
+                val dstIp = p.copyOfRange(dstOff, dstOff + 4)
+                val session = TcpSession(key, srcIp, srcPort, dstIp, dstPort, seq, window, clientOpts)
                 sessions[key] = session
                 session.lastActive.set(now)
                 session.sendSynAck()
@@ -156,7 +234,9 @@ class Tun2Socks(
         }
         val session = existing ?: run {
             // Unknown flow: politely reset it so the app fails fast.
-            writeTcp(srcIp, srcPort, dstIp, dstPort, ack, seq + payloadLen, FLAG_RST or FLAG_ACK, EMPTY)
+            val srcIp = p.copyOfRange(srcOff, srcOff + 4)
+            val dstIp = p.copyOfRange(dstOff, dstOff + 4)
+            writeTcp(srcIp, srcPort, dstIp, dstPort, ack, (seq + payloadLen) and SEQ_MASK, FLAG_RST or FLAG_ACK, EMPTY)
             return
         }
 
@@ -174,47 +254,75 @@ class Tun2Socks(
         p: ByteArray,
         ihl: Int,
         total: Int,
-        srcIp: ByteArray,
-        dstIp: ByteArray
+        srcOff: Int,
+        dstOff: Int
     ) {
         val srcPort = u16(p, ihl)
         val dstPort = u16(p, ihl + 2)
         val payloadLen = u16(p, ihl + 4) - 8
         val start = ihl + 8
         if (payloadLen <= 0 || start + payloadLen > total) return
-        if (dstPort != 53) return
+        val srcIp = p.copyOfRange(srcOff, srcOff + 4)
+        val dstIp = p.copyOfRange(dstOff, dstOff + 4)
+
+        if (dstPort != 53) {
+            // No UDP relay is available: tell the sender immediately instead of
+            // silently black-holing QUIC/HTTP3 so the app falls back to TCP.
+            sendIcmpPortUnreachable(p, ihl, total, srcIp, dstIp)
+            return
+        }
 
         val query = p.copyOfRange(start, start + payloadLen)
         val server = ipString(dstIp)
-
-        Thread {
-            var duplex: Duplex? = null
-            try {
-                duplex = connector.openTcp(server, 53)
-                val out = duplex.output
-                out.write((query.size shr 8) and 0xFF)
-                out.write(query.size and 0xFF)
-                out.write(query)
-                out.flush()
-                val input = duplex.input
-                val hi = input.read()
-                val lo = input.read()
-                if (hi < 0 || lo < 0) return@Thread
-                val len = (hi shl 8) or lo
-                val resp = ByteArray(len)
-                var off = 0
-                while (off < len) {
-                    val n = input.read(resp, off, len - off)
-                    if (n < 0) return@Thread
-                    off += n
-                }
-                sendUdp(resp, dstIp, dstPort, srcIp, srcPort)
-            } catch (t: Throwable) {
-                log("DNS lookup via $server failed: ${t.message}")
-            } finally {
-                runCatching { duplex?.close() }
+        val maxDnsBytes = maxOf(512, minOf(1232, mtu - 28))
+        dnsForwarder.handleQuery(server, query) { response ->
+            if (!running.get()) return@handleQuery
+            val wire = if (response.size > maxDnsBytes) {
+                DnsForwarder.truncateResponse(response, maxDnsBytes)
+            } else response
+            if (wire.isNotEmpty()) {
+                sendUdp(wire, dstIp, dstPort, srcIp, srcPort)
             }
-        }.apply { isDaemon = true }.start()
+        }
+    }
+
+    private fun sendIcmpPortUnreachable(original: ByteArray, ihl: Int, total: Int, srcIp: ByteArray, dstIp: ByteArray) {
+        val quote = minOf(total, ihl + 8)
+        if (quote < 20) return
+        val icmpLen = 8 + quote
+        val len = 20 + icmpLen
+        val p = ByteArray(len)
+        p[0] = 0x45
+        p[2] = ((len shr 8) and 0xFF).toByte()
+        p[3] = (len and 0xFF).toByte()
+        val id = ipId.getAndIncrement() and 0xFFFF
+        p[4] = ((id shr 8) and 0xFF).toByte()
+        p[5] = (id and 0xFF).toByte()
+        p[6] = 0x40
+        p[8] = 64
+        p[9] = 1 // ICMP
+        dstIp.copyInto(p, 12)
+        srcIp.copyInto(p, 16)
+        val ipSum = ipChecksum(p, 20)
+        p[10] = ((ipSum shr 8) and 0xFF).toByte()
+        p[11] = (ipSum and 0xFF).toByte()
+        // ICMP destination unreachable / port unreachable, quoting original IP header + 8 bytes.
+        p[20] = 3
+        p[21] = 3
+        original.copyInto(p, 28, 0, quote)
+        // Compute checksum over ICMP message (p[20..len)).
+        var sum = 0
+        var i = 20
+        while (i + 1 < len) {
+            sum += ((p[i].toInt() and 0xFF) shl 8) or (p[i + 1].toInt() and 0xFF)
+            i += 2
+        }
+        if (i < len) sum += (p[i].toInt() and 0xFF) shl 8
+        while ((sum shr 16) != 0) sum = (sum and 0xFFFF) + (sum shr 16)
+        val csum = sum.inv() and 0xFFFF
+        p[22] = ((csum shr 8) and 0xFF).toByte()
+        p[23] = (csum and 0xFF).toByte()
+        writeToTun(p)
     }
 
     // ----------------------------------------------------------------- output
@@ -259,6 +367,37 @@ class Tun2Socks(
         writeToTun(p)
     }
 
+    private data class ClientTcpOptions(
+        val mss: Int,
+        val wsOffered: Boolean,
+        val wscale: Int
+    )
+
+    private fun parseTcpOptions(p: ByteArray, start: Int, end: Int): ClientTcpOptions {
+        var mss = 0
+        var wsOffered = false
+        var wscale = 0
+        var i = start
+        val limit = minOf(end, p.size)
+        while (i < limit) {
+            val kind = p[i].toInt() and 0xFF
+            if (kind == 0) break
+            if (kind == 1) { i++; continue }
+            if (i + 1 >= limit) break
+            val len = p[i + 1].toInt() and 0xFF
+            if (len < 2 || i + len > limit) break
+            if (kind == 2 && len == 4) {
+                val v = ((p[i + 2].toInt() and 0xFF) shl 8) or (p[i + 3].toInt() and 0xFF)
+                if (v >= 536) mss = v
+            } else if (kind == 3 && len == 3) {
+                wsOffered = true
+                wscale = (p[i + 2].toInt() and 0xFF).coerceIn(0, 14)
+            }
+            i += len
+        }
+        return ClientTcpOptions(mss, wsOffered, wscale)
+    }
+
     private fun writeTcp(
         srcIp: ByteArray,
         srcPort: Int,
@@ -267,9 +406,13 @@ class Tun2Socks(
         seq: Long,
         ack: Long,
         flags: Int,
-        payload: ByteArray
+        payload: ByteArray,
+        window: Int = 0xFFFF,
+        options: ByteArray? = null
     ) {
-        val len = 40 + payload.size
+        val optLen = options?.size ?: 0
+        val tcpHdrLen = 20 + optLen
+        val len = 20 + tcpHdrLen + payload.size
         val p = ByteArray(len)
         p[0] = 0x45
         p[2] = ((len shr 8) and 0xFF).toByte()
@@ -292,13 +435,15 @@ class Tun2Socks(
         p[23] = (dstPort and 0xFF).toByte()
         putU32(p, 24, seq)
         putU32(p, 28, ack)
-        p[32] = 0x50
+        p[32] = ((tcpHdrLen / 4) shl 4).toByte()
         p[33] = flags.toByte()
-        p[34] = 0xFF.toByte()
-        p[35] = 0xFF.toByte()
-        payload.copyInto(p, 40)
+        val win = window.coerceIn(0, 65535)
+        p[34] = ((win shr 8) and 0xFF).toByte()
+        p[35] = (win and 0xFF).toByte()
+        if (options != null) options.copyInto(p, 40)
+        if (payload.isNotEmpty()) payload.copyInto(p, 40 + optLen)
 
-        val sum = tcpChecksum(p, 20, 20 + payload.size)
+        val sum = tcpChecksum(p, 20, tcpHdrLen + payload.size)
         p[36] = ((sum shr 8) and 0xFF).toByte()
         p[37] = (sum and 0xFF).toByte()
 
@@ -309,8 +454,12 @@ class Tun2Socks(
         try {
             synchronized(writeLock) {
                 tunOut.write(packet)
+                // Actual TUN interface counter: every byte successfully
+                // written to the TUN device is download traffic, exactly once
+                // at this boundary (headers/retransmits included as real
+                // interface bytes; no payload/header double counting).
+                onDownload(packet.size.toLong())
             }
-            onDownload(packet.size.toLong())
         } catch (_: Throwable) {
             // tun closed
         }
@@ -323,9 +472,10 @@ class Tun2Socks(
         val flags: Int,
         val payload: ByteArray,
         @Volatile var sentAt: Long,
-        @Volatile var retries: Int
+        @Volatile var retries: Int,
+        val options: ByteArray? = null
     ) {
-        val end: Long get() = (seq + payload.size) and 0xFFFFFFFFL
+        val end: Long get() = (seq + payload.size + if (flags and FLAG_SYN != 0 || flags and FLAG_FIN != 0) 1 else 0) and 0xFFFFFFFFL
     }
 
     private inner class TcpSession(
@@ -335,13 +485,19 @@ class Tun2Socks(
         private val dstIp: ByteArray,
         private val dstPort: Int,
         clientIsn: Long,
-        clientWindow: Int
+        clientWindow: Int,
+        clientOpts: ClientTcpOptions
     ) {
         val ourIsn: Long = Random.nextLong() and 0xFFFFFFFFL
-        var sndUna: Long = ourIsn
-        var sndNxt: Long = (ourIsn + 1) and SEQ_MASK
-        var rcvNxt: Long = (clientIsn + 1) and SEQ_MASK
-        @Volatile var peerWindow: Int = clientWindow.coerceIn(1024, 65535)
+        @Volatile var sndUna: Long = ourIsn
+        @Volatile var sndNxt: Long = (ourIsn + 1) and SEQ_MASK
+        @Volatile var rcvNxt: Long = (clientIsn + 1) and SEQ_MASK
+        private val peerShift: Int = if (clientOpts.wsOffered) clientOpts.wscale else 0
+        private val ourShift: Int = if (clientOpts.wsOffered) OUR_WSCALE else 0
+        private val segMss: Int = minOf(mss, if (clientOpts.mss > 0) clientOpts.mss else mss)
+        @Volatile var peerWindow: Int = if (clientOpts.wsOffered) {
+            (clientWindow.toLong() shl clientOpts.wscale).toInt()
+        } else clientWindow
         @Volatile var established = false
         @Volatile var closed = false
         @Volatile var finSent = false
@@ -351,14 +507,38 @@ class Tun2Socks(
         val outQueue = LinkedBlockingQueue<ByteArray>()
         val queuedBytes = AtomicInteger(0)
         @Volatile var stream: Duplex? = null
+        @Volatile private var lastAdvertisedAvail = MAX_RECV_QUEUE
         private val pumpsStarted = AtomicBoolean(false)
+        private val ooo = java.util.TreeMap<Long, ByteArray>()
+        @Volatile private var oooBytes = 0
+        private var clientFin = false
+        private var srtt = 0L
+        private var rttvar = 0L
+        private var rto = 1000L
+        private val synOptions: ByteArray = buildList<Byte> {
+            add(2); add(4); add(((mss shr 8) and 0xFF).toByte()); add((mss and 0xFF).toByte())
+            if (clientOpts.wsOffered) {
+                add(1); add(3); add(3); add(OUR_WSCALE.toByte())
+            }
+        }.toByteArray()
+
+        private fun availableWindow(): Int =
+            (MAX_RECV_QUEUE - queuedBytes.get() - oooBytes).coerceAtLeast(0)
+
+        private fun receiveWindowField(): Int {
+            val avail = availableWindow()
+            lastAdvertisedAvail = avail
+            return if (ourShift == 0) avail.coerceAtMost(65535) else (avail shr ourShift).coerceAtMost(65535)
+        }
 
         fun sendSynAck() {
-            val s = Sent(ourIsn, FLAG_SYN or FLAG_ACK, EMPTY, System.currentTimeMillis(), 0)
+            val opts = synOptions
+            val s = Sent(ourIsn, FLAG_SYN or FLAG_ACK, EMPTY, System.currentTimeMillis(), 0, opts)
             synchronized(unacked) {
                 if (unacked.none { it.flags and FLAG_SYN != 0 }) unacked.addLast(s)
             }
-            writeTcp(dstIp, dstPort, srcIp, srcPort, ourIsn, rcvNxt, FLAG_SYN or FLAG_ACK, EMPTY)
+            writeTcp(dstIp, dstPort, srcIp, srcPort, ourIsn, rcvNxt, FLAG_SYN or FLAG_ACK, EMPTY,
+                window = receiveWindowField(), options = opts)
         }
 
         fun connectRemote(payloadLen: Int, packet: ByteArray, payloadStart: Int) {
@@ -367,62 +547,140 @@ class Tun2Socks(
                 log("TCP SYN with payload ignored")
             }
             val host = ipString(dstIp)
-            Thread({
+            spawn("tcp-connect-$host-$dstPort") {
                 try {
-                    val duplex = connector.openTcp(host, dstPort)
-                    if (closed) {
+                    val duplex = openStream(host, dstPort)
+                    if (closed || !running.get()) {
                         runCatching { duplex.close() }
-                        return@Thread
+                        return@spawn
                     }
                     stream = duplex
                     startPumps(duplex)
                 } catch (t: Throwable) {
-                    log("TCP $host:$dstPort failed: ${t.message}")
+                    if (running.get() && !closed) log("TCP $host:$dstPort failed: ${t.message}")
                     reset()
                 }
-            }, "tcp-connect").apply { isDaemon = true; start() }
+            }
         }
 
         private fun startPumps(duplex: Duplex) {
             if (!pumpsStarted.compareAndSet(false, true)) return
 
-            Thread({
-                val buffer = ByteArray(16384)
+            spawn("tcp-rx") {
+                val buffer = ByteArray(32768)
                 try {
                     while (running.get() && !closed) {
                         val n = duplex.input.read(buffer)
                         if (n < 0) break
                         if (n == 0) continue
-                        sendData(buffer.copyOf(n))
+                        sendData(buffer, n)
                     }
                 } catch (_: Throwable) {
-                    // remote closed
+                    // remote closed or tunnel stopped
                 }
                 if (running.get() && !closed) sendFin()
-            }, "tcp-rx").apply { isDaemon = true; start() }
+            }
 
-            Thread({
+            spawn("tcp-tx") {
+                // Coalesce immediately queued client segments into one write.
+                // A single segment still goes out immediately; under load this
+                // cuts per-write/flush overhead through SOCKS5, SSH and SlowDNS
+                // without retaining data or changing flow control.
+                val writeBatch = ByteArray(16 * 1024)
+                var carry: ByteArray? = null
                 try {
                     while (running.get() && !closed) {
-                        val chunk = outQueue.poll(400, TimeUnit.MILLISECONDS) ?: continue
-                        duplex.output.write(chunk)
-                        duplex.output.flush()
-                        queuedBytes.addAndGet(-chunk.size)
+                        val first = carry ?: outQueue.poll(400, TimeUnit.MILLISECONDS)
+                        carry = null
+                        if (first == null) {
+                            if (clientFin) {
+                                runCatching { duplex.close() }
+                                break
+                            }
+                            continue
+                        }
+                        var total = 0
+                        var chunk: ByteArray? = first
+                        while (chunk != null) {
+                            if (chunk.size > writeBatch.size) {
+                                // Defensive: never loop without progress.
+                                if (total == 0) {
+                                    duplex.output.write(chunk)
+                                    duplex.output.flush()
+                                    queuedBytes.getAndAdd(-chunk.size)
+                                    total = -1
+                                } else {
+                                    carry = chunk
+                                }
+                                break
+                            }
+                            if (total + chunk.size > writeBatch.size) {
+                                carry = chunk
+                                break
+                            }
+                            chunk.copyInto(writeBatch, total)
+                            total += chunk.size
+                            if (total >= writeBatch.size) break
+                            chunk = outQueue.poll() ?: break
+                        }
+                        if (total > 0) {
+                            duplex.output.write(writeBatch, 0, total)
+                            duplex.output.flush()
+                            queuedBytes.getAndAdd(-total)
+                        }
+                        // Send window updates as the queue drains (not only when
+                        // it crosses half capacity). With a slow tunnel a zero
+                        // window that waits for half a megabyte to drain can
+                        // stall uploads for many seconds. Advertise progress as
+                        // soon as two segments of receive space open up, and
+                        // immediately when reopening a zero window.
+                        if (established && !closed) {
+                            val availNow = availableWindow()
+                            val announced = lastAdvertisedAvail
+                            val reopen = announced < segMss && availNow >= segMss
+                            val growth = availNow - announced >= maxOf(2 * segMss, 8192)
+                            if (reopen || growth) sendAck()
+                        }
+                        if (clientFin && carry == null && outQueue.isEmpty() && queuedBytes.get() <= 0) {
+                            runCatching { duplex.close() }
+                            break
+                        }
                     }
                 } catch (_: Throwable) {
-                    reset()
+                    if (running.get() && !closed) reset()
                 }
-            }, "tcp-tx").apply { isDaemon = true; start() }
+            }
+        }
+
+        private fun sampleRtt(ms: Long) {
+            if (ms <= 0) return
+            if (srtt == 0L) {
+                srtt = ms
+                rttvar = ms / 2
+            } else {
+                val diff = kotlin.math.abs(ms - srtt)
+                rttvar = (3 * rttvar + diff) / 4
+                srtt = (7 * srtt + ms) / 8
+            }
+            rto = (srtt + 4 * rttvar).coerceIn(500L, 10_000L)
         }
 
         fun onAck(ack: Long, window: Int) {
-            peerWindow = window.coerceIn(1024, 65535)
+            val scaled = (window.toLong() shl peerShift).coerceAtMost(MAX_IN_FLIGHT.toLong())
+            peerWindow = scaled.toInt()
+            val now = System.currentTimeMillis()
             synchronized(unacked) {
                 while (unacked.isNotEmpty()) {
                     val first = unacked.peekFirst()
-                    if (seqLE(first.end, ack)) unacked.removeFirst() else break
+                    if (seqLE(first.end, ack)) {
+                        unacked.removeFirst()
+                        if (first.retries == 0 && first.flags and FLAG_FIN == 0) {
+                            sampleRtt(now - first.sentAt)
+                        }
+                    } else break
                 }
                 if (seqLE(sndUna, ack) && seqLE(ack, sndNxt)) sndUna = ack
+                (unacked as java.lang.Object).notifyAll()
             }
             if (!established && seqLE((ourIsn + 1) and SEQ_MASK, ack)) {
                 established = true
@@ -430,80 +688,158 @@ class Tun2Socks(
             }
         }
 
+        private fun deliver(data: ByteArray, start: Int, len: Int): Boolean {
+            if (len <= 0) return true
+            if (queuedBytes.get() + len > MAX_RECV_QUEUE) return false
+            val copy = if (start == 0 && len == data.size) data else data.copyOfRange(start, start + len)
+            if (!outQueue.offer(copy)) return false
+            queuedBytes.addAndGet(len)
+            rcvNxt = (rcvNxt + len) and SEQ_MASK
+            return true
+        }
+
+        private fun drainOutOfOrder(): Boolean {
+            while (true) {
+                val e = ooo.firstEntry() ?: return true
+                val s = e.key
+                val data = e.value
+                val end = (s + data.size) and SEQ_MASK
+                if (seqLE(end, rcvNxt)) {
+                    ooo.pollFirstEntry()
+                    oooBytes -= data.size
+                    continue
+                }
+                if (s != rcvNxt) return true
+                ooo.pollFirstEntry()
+                oooBytes -= data.size
+                if (seqLE(s, rcvNxt) && !seqLE(end, rcvNxt)) {
+                    val skip = ((rcvNxt - s) and SEQ_MASK).toInt()
+                    if (!deliver(data, skip, data.size - skip)) {
+                        ooo[s] = data
+                        oooBytes += data.size
+                        return false
+                    }
+                } else {
+                    ooo[s] = data
+                    oooBytes += data.size
+                    return false
+                }
+            }
+        }
+
         fun onClientData(seq: Long, p: ByteArray, start: Int, len: Int) {
-            if (closed) return
-            if (queuedBytes.get() > 512 * 1024) {
-                // Do not acknowledge: the sender's window closes and we recover
-                // once the proxy drains.
+            if (closed || len <= 0) return
+            var segSeq = seq
+            var segStart = start
+            var segLen = len
+            val end = (seq + len) and SEQ_MASK
+            if (seqLE(end, rcvNxt)) {
+                sendAck() // pure duplicate
                 return
             }
             if (seq != rcvNxt) {
-                // Out of order or duplicate: acknowledge what we expect.
+                if (seqLE(seq, rcvNxt)) {
+                    // Partially overlapping retransmission: keep only the new
+                    // bytes beyond rcvNxt instead of parking a stale segment in
+                    // the out-of-order map where it can never be delivered.
+                    val skip = ((rcvNxt - seq) and SEQ_MASK).toInt()
+                    if (skip in 1 until segLen) {
+                        segSeq = rcvNxt
+                        segStart = start + skip
+                        segLen -= skip
+                    }
+                }
+            }
+            if (segSeq != rcvNxt) {
+                // Out-of-order segment: buffer it (bounded) and ask for the gap.
+                if (seqLE(rcvNxt, segSeq) && oooBytes + segLen <= OOO_LIMIT && ooo.size < 128 && !ooo.containsKey(segSeq)) {
+                    val copy = p.copyOfRange(segStart, segStart + segLen)
+                    ooo[segSeq] = copy
+                    oooBytes += segLen
+                }
                 sendAck()
                 return
             }
-            val copy = p.copyOfRange(start, start + len)
-            if (outQueue.offer(copy)) queuedBytes.addAndGet(len)
-            rcvNxt = (rcvNxt + len) and SEQ_MASK
+            val copy = p.copyOfRange(segStart, segStart + segLen)
+            if (!deliver(copy, 0, copy.size)) {
+                // Receive queue full: do not advance, sender will retry after window opens.
+                sendAck()
+                return
+            }
+            drainOutOfOrder()
             sendAck()
         }
 
         fun onClientFin(seq: Long) {
             if (closed) return
+            clientFin = true
             if (seq == rcvNxt) rcvNxt = (rcvNxt + 1) and SEQ_MASK
             sendAck()
-            sendFin()
-            runCatching { stream?.close() }
-            closingAt = System.currentTimeMillis()
-            closed = true
         }
 
         fun sendAck() {
             if (closed) return
-            writeTcp(dstIp, dstPort, srcIp, srcPort, sndNxt, rcvNxt, FLAG_ACK, EMPTY)
+            writeTcp(dstIp, dstPort, srcIp, srcPort, sndNxt, rcvNxt, FLAG_ACK, EMPTY,
+                window = receiveWindowField())
         }
 
-        fun sendData(data: ByteArray) {
+        fun sendData(data: ByteArray, dataLen: Int = data.size) {
+            val limit = minOf(dataLen, data.size)
             var offset = 0
-            while (offset < data.size && running.get() && !closed) {
-                var waited = 0
-                while (inFlight() > maxOf(peerWindow, 32 * 1024) && running.get() && !closed) {
-                    Thread.sleep(5)
-                    waited += 5
-                    if (waited > 30_000) return
-                }
-                val len = minOf(MSS, data.size - offset)
-                val chunk = data.copyOfRange(offset, offset + len)
-                val seq = sndNxt
+            while (offset < limit && running.get() && !closed) {
+                var sendLen = 0
                 synchronized(unacked) {
-                    unacked.addLast(Sent(seq, FLAG_ACK or FLAG_PSH, chunk, System.currentTimeMillis(), 0))
+                    var waited = 0L
+                    while (running.get() && !closed) {
+                        val win = minOf(peerWindow.toLong(), MAX_IN_FLIGHT.toLong())
+                        val room = win - inFlight()
+                        if (room > 0) {
+                            sendLen = minOf(segMss.toLong(), room, (limit - offset).toLong()).toInt()
+                            if (sendLen > 0) break
+                        }
+                        try {
+                            (unacked as java.lang.Object).wait(100)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                        waited += 100
+                        if (waited > 60_000) return
+                    }
                 }
-                sndNxt = (sndNxt + len) and SEQ_MASK
-                writeTcp(dstIp, dstPort, srcIp, srcPort, seq, rcvNxt, FLAG_ACK or FLAG_PSH, chunk)
+                if (closed) return
+                if (sendLen <= 0) continue
+                val len = sendLen
+                val chunk = data.copyOfRange(offset, offset + len)
+                val seq: Long
+                synchronized(unacked) {
+                    seq = sndNxt
+                    unacked.addLast(Sent(seq, FLAG_ACK or FLAG_PSH, chunk, System.currentTimeMillis(), 0))
+                    sndNxt = (sndNxt + len) and SEQ_MASK
+                }
+                writeTcp(dstIp, dstPort, srcIp, srcPort, seq, rcvNxt, FLAG_ACK or FLAG_PSH, chunk,
+                    window = receiveWindowField())
                 offset += len
                 lastActive.set(System.currentTimeMillis())
             }
         }
 
         fun sendFin() {
-            if (finSent || closed) {
-                if (!finSent) {
-                    finSent = true
-                    closingAt = System.currentTimeMillis()
-                    writeTcp(dstIp, dstPort, srcIp, srcPort, sndNxt, rcvNxt, FLAG_FIN or FLAG_ACK, EMPTY)
-                    sndNxt = (sndNxt + 1) and SEQ_MASK
-                }
-                return
-            }
+            if (finSent || closed) return
             finSent = true
             closingAt = System.currentTimeMillis()
-            writeTcp(dstIp, dstPort, srcIp, srcPort, sndNxt, rcvNxt, FLAG_FIN or FLAG_ACK, EMPTY)
-            sndNxt = (sndNxt + 1) and SEQ_MASK
+            val seq = sndNxt
+            synchronized(unacked) {
+                unacked.addLast(Sent(seq, FLAG_FIN or FLAG_ACK, EMPTY, System.currentTimeMillis(), 0))
+                sndNxt = (sndNxt + 1) and SEQ_MASK
+            }
+            writeTcp(dstIp, dstPort, srcIp, srcPort, seq, rcvNxt, FLAG_FIN or FLAG_ACK, EMPTY,
+                window = receiveWindowField())
         }
 
         fun reset() {
             if (closed) return
-            writeTcp(dstIp, dstPort, srcIp, srcPort, sndNxt, rcvNxt, FLAG_RST or FLAG_ACK, EMPTY)
+            writeTcp(dstIp, dstPort, srcIp, srcPort, sndNxt, rcvNxt, FLAG_RST or FLAG_ACK, EMPTY,
+                window = receiveWindowField())
             closeNow()
         }
 
@@ -519,7 +855,8 @@ class Tun2Socks(
             val resend = ArrayList<Sent>()
             synchronized(unacked) {
                 for (s in unacked) {
-                    if (now - s.sentAt >= 500) resend.add(s)
+                    val effRto = minOf(rto shl minOf(s.retries, 4), 15_000L)
+                    if (now - s.sentAt >= effRto) resend.add(s)
                 }
             }
             for (s in resend) {
@@ -530,35 +867,42 @@ class Tun2Socks(
                 }
                 s.retries += 1
                 s.sentAt = now
-                writeTcp(dstIp, dstPort, srcIp, srcPort, s.seq, rcvNxt, s.flags, s.payload)
+                writeTcp(dstIp, dstPort, srcIp, srcPort, s.seq, rcvNxt, s.flags, s.payload,
+                    window = receiveWindowField(), options = s.options)
             }
         }
 
         private fun inFlight(): Long = (sndNxt - sndUna) and SEQ_MASK
+
+        fun finished(): Boolean = finSent && synchronized(unacked) { unacked.isEmpty() }
     }
 
     private fun timerLoop() {
         val cleanupEvery = 5_000L
         var lastCleanup = 0L
-        while (running.get()) {
-            Thread.sleep(200)
-            val now = System.currentTimeMillis()
-            for (session in sessions.values) {
-                session.retransmit(now)
-            }
-            if (now - lastCleanup > cleanupEvery) {
-                lastCleanup = now
-                val iterator = sessions.entries.iterator()
-                while (iterator.hasNext()) {
-                    val entry = iterator.next()
-                    val s = entry.value
-                    val idle = now - s.lastActive.get()
-                    if ((s.closed && now - s.closingAt > 3_000) || idle > 180_000) {
-                        s.closeNow()
-                        iterator.remove()
+        try {
+            while (running.get()) {
+                Thread.sleep(200)
+                val now = System.currentTimeMillis()
+                for (session in sessions.values) {
+                    session.retransmit(now)
+                }
+                if (now - lastCleanup > cleanupEvery) {
+                    lastCleanup = now
+                    val iterator = sessions.entries.iterator()
+                    while (iterator.hasNext()) {
+                        val entry = iterator.next()
+                        val s = entry.value
+                        val idle = now - s.lastActive.get()
+                        if (((s.closed || s.finished()) && now - s.closingAt > 3_000) || idle > 180_000) {
+                            s.closeNow()
+                            iterator.remove()
+                        }
                     }
                 }
             }
+        } catch (_: InterruptedException) {
+            // stopped
         }
     }
 
@@ -582,11 +926,11 @@ class Tun2Socks(
         p[off + 3] = (value and 0xFF).toByte()
     }
 
-    private fun ipInt(ip: ByteArray): Int =
-        ((ip[0].toInt() and 0xFF) shl 24) or
-            ((ip[1].toInt() and 0xFF) shl 16) or
-            ((ip[2].toInt() and 0xFF) shl 8) or
-            (ip[3].toInt() and 0xFF)
+    private fun ipInt(p: ByteArray, off: Int): Int =
+        ((p[off].toInt() and 0xFF) shl 24) or
+            ((p[off + 1].toInt() and 0xFF) shl 16) or
+            ((p[off + 2].toInt() and 0xFF) shl 8) or
+            (p[off + 3].toInt() and 0xFF)
 
     private fun ipString(ip: ByteArray): String =
         "${ip[0].toInt() and 0xFF}.${ip[1].toInt() and 0xFF}.${ip[2].toInt() and 0xFF}.${ip[3].toInt() and 0xFF}"
