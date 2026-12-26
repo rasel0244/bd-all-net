@@ -1116,9 +1116,11 @@ object SlowDnsProbe {
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("wifi")
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("eth")
                 }.joinToString("+").ifBlank { "other" }
-                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                parts += "$network|${props?.interfaceName.orEmpty()}|$transports|" +
-                    "${if (validated) "v" else "u"}|$dns"
+                // Validation state flips frequently on mobile networks and
+                // does not change which DNS resolver is usable, so it is not
+                // part of the resolver fingerprint. This prevents capability
+                // updates from being mistaken for a SIM/Wi-Fi change.
+                parts += "$network|${props?.interfaceName.orEmpty()}|$transports|$dns"
             }
             parts.sorted().joinToString("\n")
         } catch (_: Throwable) {

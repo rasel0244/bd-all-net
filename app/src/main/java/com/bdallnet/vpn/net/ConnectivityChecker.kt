@@ -26,14 +26,29 @@ object ConnectivityChecker {
         val host: String,
         val path: String,
         val expectedStatus: String,
-        val accept: (Int) -> Boolean
+        val accept: (Int) -> Boolean,
+        val port: Int = 80,
+        /** False means a plain TCP reachability probe to [host]:[port]. */
+        val http: Boolean = true
     )
 
     private val GENERATE_204: (Int) -> Boolean = { it == 204 }
     private val CLOUDFLARE_ROOT: (Int) -> Boolean = { it in 200..399 }
 
     /** A single endpoint must not stall the whole fallback chain. */
-    private const val PER_ENDPOINT_TIMEOUT_MS = 6_500L
+    private const val PER_ENDPOINT_TIMEOUT_MS = 4_000L
+
+    private val TCP_OK: (Int) -> Boolean = { it == 200 }
+
+    private fun tcpEndpoint(host: String, port: Int = 443) = Endpoint(
+        "tcp://$host:$port",
+        host,
+        "",
+        "TCP $port",
+        TCP_OK,
+        port,
+        http = false
+    )
 
     private val pool = Executors.newCachedThreadPool { r ->
         Thread(r, "connectivity-check").apply { isDaemon = true }
@@ -48,11 +63,28 @@ object ConnectivityChecker {
             GENERATE_204
         ),
         Endpoint(
+            "http://cp.cloudflare.com/generate_204",
+            "cp.cloudflare.com",
+            "/generate_204",
+            "HTTP 204",
+            GENERATE_204
+        ),
+        Endpoint(
             "http://www.gstatic.com/generate_204",
             "www.gstatic.com",
             "/generate_204",
             "HTTP 204",
             GENERATE_204
+        ),
+        // IP-literal and TCP fallbacks keep the check working when DNS or
+        // outbound port 80 is temporarily blocked on the path to the server.
+        tcpEndpoint("1.1.1.1"),
+        Endpoint(
+            "http://1.1.1.1/",
+            "1.1.1.1",
+            "/",
+            "HTTP 2xx/3xx",
+            CLOUDFLARE_ROOT
         ),
         Endpoint(
             "http://www.google.com/generate_204",
@@ -68,6 +100,7 @@ object ConnectivityChecker {
             "HTTP 204",
             GENERATE_204
         ),
+        tcpEndpoint("8.8.8.8"),
         Endpoint(
             "http://connectivitycheck.android.com/generate_204",
             "connectivitycheck.android.com",
@@ -82,13 +115,7 @@ object ConnectivityChecker {
             "HTTP 204",
             GENERATE_204
         ),
-        Endpoint(
-            "http://cp.cloudflare.com/generate_204",
-            "cp.cloudflare.com",
-            "/generate_204",
-            "HTTP 204",
-            GENERATE_204
-        ),
+        tcpEndpoint("1.0.0.1"),
         Endpoint(
             "http://cp.cloudflare.com/",
             "cp.cloudflare.com",
@@ -173,14 +200,19 @@ object ConnectivityChecker {
                 }
                 val jitter = if (latencies.size > 1) jitterSum / (latencies.size - 1) else 0L
                 val lossPct = ((failedProbes.toLong() * 100L + totalProbes / 2L) / totalProbes).toInt()
-                val detail = "HTTP ${attempt.status} from ${endpoint.host} in $average ms" +
+                val baseDetail = if (endpoint.http) {
+                    "HTTP ${attempt.status} from ${endpoint.host} in $average ms"
+                } else {
+                    "TCP ${endpoint.port} to ${endpoint.host} in $average ms"
+                }
+                val detail = baseDetail +
                     if (totalProbes > 1) {
                         " (jitter $jitter ms, probe loss $lossPct% of $totalProbes probes)"
                     } else ""
                 return Result(
                     online = true,
                     endpoint = endpoint.url,
-                    statusCode = attempt.status,
+                    statusCode = if (endpoint.http) attempt.status else 0,
                     latencyMs = average,
                     detail = detail,
                     attempts = attempts + detail,
@@ -218,10 +250,15 @@ object ConnectivityChecker {
             var duplex: Duplex? = null
             val attemptStarted = System.nanoTime()
             try {
-                duplex = connector.openTcp(endpoint.host, 80, attemptTimeout.toInt())
+                duplex = connector.openTcp(endpoint.host, endpoint.port, attemptTimeout.toInt())
                 duplexRef.set(duplex)
                 if (abandoned.get() || isCancelled()) {
                     return@submit Attempt(0, "", 0, "cancelled")
+                }
+                if (!endpoint.http) {
+                    val latency = ((System.nanoTime() - attemptStarted) / 1_000_000L)
+                        .coerceAtLeast(1L)
+                    return@submit Attempt(200, "TCP ${endpoint.port}", latency)
                 }
                 val out = duplex.output
                 val request = buildString {

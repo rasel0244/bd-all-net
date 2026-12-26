@@ -53,13 +53,18 @@ class BdVpnService : VpnService() {
         private const val CONNECT_TIMEOUT_STANDARD_MS = 60_000L
         private const val CONNECT_TIMEOUT_SLOWDNS_MS = 180_000L
         private const val VERIFY_INTERVAL_MS = 15_000L
-        private const val VERIFY_TIMEOUT_MS = 18_000L
+        private const val VERIFY_TIMEOUT_MS = 12_000L
         private const val INITIAL_VERIFY_TIMEOUT_STANDARD_MS = 20_000L
         private const val INITIAL_VERIFY_TIMEOUT_SLOWDNS_MS = 40_000L
-        private const val VERIFY_FAILURES_BEFORE_RECONNECT = 2
-        private const val MAX_AUTO_RECONNECT = 6
-        private const val AUTO_RECONNECT_BASE_MS = 2_000L
-        private const val AUTO_RECONNECT_MAX_MS = 30_000L
+        /** Consecutive failed probes required before the tunnel is restarted. */
+        private const val VERIFY_FAILURES_BEFORE_RECONNECT = 3
+        /** Minimum time an established tunnel stays up while probes are failing. */
+        private const val OFFLINE_GRACE_MS = 30_000L
+        /** Let a new underlying network settle before probing after a callback. */
+        private const val NETWORK_VERIFY_DEBOUNCE_MS = 1_000L
+        private const val MAX_AUTO_RECONNECT = 8
+        private const val AUTO_RECONNECT_BASE_MS = 3_000L
+        private const val AUTO_RECONNECT_MAX_MS = 60_000L
         private const val NETWORK_RECONNECT_COOLDOWN_MS = 12_000L
         private const val DNS_TIMEOUT_STANDARD_MS = 6_000L
         private const val DNS_TIMEOUT_SLOWDNS_MS = 12_000L
@@ -114,18 +119,60 @@ class BdVpnService : VpnService() {
         private var xray: XrayRunner? = null
         private var dnstt: DnsttRunner? = null
 
+        private val verificationLock = Object()
+        private var verificationWakeRequested = false
+        private var lastNetworkChangeReason: String? = null
+
         fun cancel() {
             synchronized(lock) {
                 if (cancelled) return
                 cancelled = true
             }
             token.cancel()
+            synchronized(verificationLock) {
+                verificationWakeRequested = true
+                verificationLock.notifyAll()
+            }
             runCatching { ticker?.interrupt() }
             runCatching { verifier?.interrupt() }
             val w = worker
             // A failing worker tears itself down; interrupting it here would
             // abort the bounded process waits inside the runners.
             if (w !== Thread.currentThread()) runCatching { w?.interrupt() }
+        }
+
+        /** Ask the running verifier to probe now instead of waiting for its timer. */
+        fun requestVerificationNow(reason: String) {
+            synchronized(verificationLock) {
+                verificationWakeRequested = true
+                lastNetworkChangeReason = reason
+                verificationLock.notifyAll()
+            }
+        }
+
+        /**
+         * Wait up to [intervalMs] for the normal verification timer. Returns
+         * null on timeout/cancellation, or the network-change reason when a
+         * callback asked for an early check.
+         */
+        fun awaitNextVerification(intervalMs: Long): String? {
+            val deadline = SystemClock.elapsedRealtime() + intervalMs
+            synchronized(verificationLock) {
+                while (!cancelled && !verificationWakeRequested) {
+                    val remaining = deadline - SystemClock.elapsedRealtime()
+                    if (remaining <= 0L) return null
+                    try {
+                        verificationLock.wait(remaining)
+                    } catch (_: InterruptedException) {
+                        if (cancelled) return null
+                    }
+                }
+                if (cancelled) return null
+                verificationWakeRequested = false
+                val reason = lastNetworkChangeReason ?: "network changed"
+                lastNetworkChangeReason = null
+                return reason
+            }
         }
 
         fun attachConnector(c: ProxyConnector): Boolean = synchronized(lock) {
@@ -257,9 +304,11 @@ class BdVpnService : VpnService() {
     }
 
     /**
-     * A SIM/carrier (or default network) change can invalidate the resolver
-     * that was selected for the current tunnel. Automatic SlowDNS profiles are
-     * reconnected so resolver detection runs again from the new LinkProperties.
+     * Underlying network changes are advisory, never a reason to tear down a
+     * healthy tunnel. While CONNECTING, an automatic SlowDNS profile may need
+     * to restart resolver detection; once CONNECTED the verifier probes the
+     * existing tunnel first and only reconnects if real checks keep failing
+     * through the grace period.
      */
     private fun onResolverNetworkChanged(reason: String) {
         val current: ConnectSession? = synchronized(stateLock) { session }
@@ -284,19 +333,11 @@ class BdVpnService : VpnService() {
                 }
             }
             VpnPhase.CONNECTED -> {
-                val started = VpnStatus.sessionStart.value
-                val stableFor = if (started > 0L) now - started else Long.MAX_VALUE
-                // Never tear down a session that has just come up or was just
-                // restarted by another network callback: the verifier handles
-                // real connectivity loss, so network-change reconnects cannot
-                // form a flap loop.
-                if (stableFor < 5_000L) return
-                if (!claimNetworkReconnect(now, NETWORK_RECONNECT_COOLDOWN_MS)) return
-                if (autoResolver) {
-                    scheduleAutoReconnect(profile, "SlowDNS: $reason — re-detecting DNS resolver")
-                } else {
-                    scheduleAutoReconnect(profile, "Network changed ($reason) — reconnecting")
-                }
+                // Do not disconnect here. A brief handoff or validation update
+                // may leave the tunnel fully usable; waking the verifier gives
+                // it a chance to prove connectivity before any reconnect.
+                LogStore.info("Network change detected ($reason) — verifying tunnel before any reconnect")
+                current.requestVerificationNow(reason)
             }
             else -> Unit
         }
@@ -849,26 +890,53 @@ class BdVpnService : VpnService() {
      */
     private fun buildVerifier(s: ConnectSession, connector: ProxyConnector): Thread =
         Thread({
-            var failures = 0
+            var consecutiveFailures = 0
+            var firstFailureAt = 0L
             try {
                 while (!s.cancelled && VpnStatus.phase.value == VpnPhase.CONNECTED) {
-                    Thread.sleep(VERIFY_INTERVAL_MS)
+                    val networkReason = s.awaitNextVerification(VERIFY_INTERVAL_MS)
                     if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
+                    if (networkReason != null) {
+                        LogStore.info(
+                            "Network change detected ($networkReason) — probing tunnel before any reconnect"
+                        )
+                        // Give the new underlying route a moment to settle so a
+                        // handoff does not look like a dead tunnel.
+                        try {
+                            Thread.sleep(NETWORK_VERIFY_DEBOUNCE_MS)
+                        } catch (_: InterruptedException) {
+                            if (s.cancelled) break
+                        }
+                        if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
+                    }
                     if (!s.stackHealthy()) {
                         LogStore.warn("Tunnel data path stopped while connected — reconnecting")
                         VpnStatus.connectivity.value = ConnectivityState.OFFLINE
                         VpnStatus.connectivityDetail.value = "Tunnel data path stopped"
+                        VpnStatus.connectivityLatencyMs.value = 0
+                        VpnStatus.connectivityJitterMs.value = 0
+                        VpnStatus.connectivityProbeLossPct.value = 0
+                        VpnStatus.connectivityProbes.value = 0
                         scheduleAutoReconnect(s.profile, "Tunnel data path stopped")
                         break
                     }
-                    val previous = VpnStatus.connectivity.value
-                    VpnStatus.connectivity.value = ConnectivityState.CHECKING
+                    val previousState = VpnStatus.connectivity.value
+                    // Keep the last genuine ONLINE state/metrics visible while a
+                    // background probe is running; only show CHECKING while we
+                    // have not yet established connectivity (or are recovering).
+                    if (previousState == ConnectivityState.UNKNOWN ||
+                        previousState == ConnectivityState.OFFLINE
+                    ) {
+                        VpnStatus.connectivity.value = ConnectivityState.CHECKING
+                    }
                     val result = ConnectivityChecker.check(connector, VERIFY_TIMEOUT_MS) {
                         s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED
                     }
                     if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
                     if (result.online) {
-                        failures = 0
+                        val hadFailures = consecutiveFailures > 0
+                        consecutiveFailures = 0
+                        firstFailureAt = 0L
                         VpnStatus.connectivity.value = ConnectivityState.ONLINE
                         VpnStatus.connectivityDetail.value = result.detail
                         VpnStatus.connectivityLatencyMs.value = result.latencyMs
@@ -878,23 +946,36 @@ class BdVpnService : VpnService() {
                         synchronized(stateLock) {
                             if (session === s) autoReconnectAttempts = 0
                         }
-                        if (previous != ConnectivityState.ONLINE) {
-                            LogStore.info("Connectivity verified: ${result.detail}")
+                        if (hadFailures || previousState != ConnectivityState.ONLINE) {
+                            LogStore.info(
+                                if (hadFailures) {
+                                    "Connectivity recovered: ${result.detail}"
+                                } else {
+                                    "Connectivity verified: ${result.detail}"
+                                }
+                            )
                             updateNotification("Connected", "${s.profile.name} • ${result.latencyMs} ms")
                         }
                     } else {
-                        failures += 1
-                        VpnStatus.connectivity.value = ConnectivityState.OFFLINE
-                        VpnStatus.connectivityDetail.value = result.detail
-                        VpnStatus.connectivityLatencyMs.value = 0
-                        VpnStatus.connectivityJitterMs.value = 0
-                        VpnStatus.connectivityProbeLossPct.value = 0
-                        VpnStatus.connectivityProbes.value = 0
+                        val now = System.currentTimeMillis()
+                        if (consecutiveFailures == 0) firstFailureAt = now
+                        consecutiveFailures += 1
+                        val failingForMs = (now - firstFailureAt).coerceAtLeast(0L)
                         LogStore.warn(
-                            "Connectivity check failed ($failures/$VERIFY_FAILURES_BEFORE_RECONNECT): " +
-                                result.detail
+                            "Connectivity check failed " +
+                                "($consecutiveFailures/$VERIFY_FAILURES_BEFORE_RECONNECT, " +
+                                "${failingForMs / 1000}s): ${result.detail}"
                         )
-                        if (failures >= VERIFY_FAILURES_BEFORE_RECONNECT) {
+                        val thresholdReached =
+                            consecutiveFailures >= VERIFY_FAILURES_BEFORE_RECONNECT &&
+                                failingForMs >= OFFLINE_GRACE_MS
+                        if (thresholdReached) {
+                            VpnStatus.connectivity.value = ConnectivityState.OFFLINE
+                            VpnStatus.connectivityDetail.value = result.detail
+                            VpnStatus.connectivityLatencyMs.value = 0
+                            VpnStatus.connectivityJitterMs.value = 0
+                            VpnStatus.connectivityProbeLossPct.value = 0
+                            VpnStatus.connectivityProbes.value = 0
                             var muxFallback = false
                             if ((s.profile.protocol == Protocol.VLESS ||
                                     s.profile.protocol == Protocol.VMESS) &&
@@ -903,7 +984,7 @@ class BdVpnService : VpnService() {
                                 xrayMultiplexDisabledKey = profileKey(s.profile)
                                 muxFallback = true
                                 LogStore.warn(
-                                    "Xray multiplex failed twice — retrying this server without multiplex"
+                                    "Xray multiplex failed repeated checks — retrying this server without multiplex"
                                 )
                             }
                             val reason = if (muxFallback) {
@@ -912,7 +993,16 @@ class BdVpnService : VpnService() {
                                 "Internet connectivity lost"
                             }
                             if (scheduleAutoReconnect(s.profile, reason)) break
-                            failures = VERIFY_FAILURES_BEFORE_RECONNECT - 1
+                            // Another reconnect is already in progress; keep
+                            // probing instead of spinning at the threshold.
+                            consecutiveFailures = VERIFY_FAILURES_BEFORE_RECONNECT - 1
+                        } else {
+                            // Grace period: keep the active tunnel and its last
+                            // genuine state/metrics instead of flipping to a
+                            // false OFFLINE on a single failed probe.
+                            VpnStatus.connectivityDetail.value =
+                                "Connectivity check failed ($consecutiveFailures/" +
+                                    "$VERIFY_FAILURES_BEFORE_RECONNECT); retrying — ${result.detail}"
                         }
                     }
                 }

@@ -99,6 +99,30 @@ SHA-256 `f83fe3e675b7c479990e53e2eccab0a261a9a1fcb78ad81e2e46ff2a8ac19215`
 (versionCode 56 / versionName 1.0.55); prior artifacts including
 `bd-all-net-v1.0.53-release.apk` and older are kept.
 
+v1.0.56 connectivity stability and false-disconnect fix:
+- Root cause fixed: underlying network callback changes no longer tear down
+  a healthy connected tunnel. After connect, network handoffs/DNS updates only
+  wake an immediate real probe; the tunnel is restarted only after repeated
+  failed probes through a grace period. Automatic SlowDNS resolver re-detection
+  during CONNECTING is preserved.
+- Network fingerprint no longer treats Android validation-state flips as a
+  SIM/Wi-Fi change, preventing callback reconnect loops; SlowDNS detection still
+  runs on real interface/transport/DNS changes.
+- Connectivity verifier now requires 3 consecutive real failures plus a 30s
+  grace period before any auto-reconnect, keeps the last genuine ONLINE state
+  and ping/loss/jitter visible while probing, and logs recovery if connectivity
+  returns during the grace period. A single failed check never disconnects.
+- Probe fallback now mixes several generate_204 hosts with IP-literal HTTP and
+  direct TCP 443 reachability endpoints, each with a 4s per-endpoint timeout
+  and bounded overall check; a blocked port 80 or DNS hiccup no longer looks
+  like total internet loss. SSH channel-open timeout is bounded to 15s.
+- Reconnect backoff is 3s..60s up to 8 attempts, resets on success, and keeps
+  the existing manual disconnect behavior. Speeds and ping/jitter/loss remain
+  genuine measurements from TUN counters and real probe RTTs.
+- Existing protocols, profiles, configurations, UI, native cores and user data
+  are unchanged. Compile PASS; on-device runtime validation NOT TESTED /
+  BLOCKED from Termux (no adb/device transport).
+
 v1.0.55 compatibility restore and cumulative v1.0.53 baseline:
 - Restores all five original protocols (**VLESS, VMess, Trojan, SSH,
   SlowDNS**) to the new-profile editor; Trojan and SSH are no longer limited

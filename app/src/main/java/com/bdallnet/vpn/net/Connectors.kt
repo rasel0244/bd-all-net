@@ -238,6 +238,9 @@ class SshConnector(private val client: SSHClient) : ProxyConnector {
                 signal?.throwIfCancelled()
                 client.authPassword(username, password)
                 signal?.throwIfCancelled()
+                // Bound channel-open waits so a stalled tunnel cannot leave
+                // connectivity probes or new user flows hanging forever.
+                runCatching { client.connection.timeoutMs = 15_000 }
             } catch (t: Throwable) {
                 runCatching { client.socket?.close() }
                 runCatching { client.close() }
