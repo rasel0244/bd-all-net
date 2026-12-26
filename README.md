@@ -94,10 +94,34 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.55-release.apk`, 34,673,243 bytes,
-SHA-256 `f83fe3e675b7c479990e53e2eccab0a261a9a1fcb78ad81e2e46ff2a8ac19215`
-(versionCode 56 / versionName 1.0.55); prior artifacts including
+`bd-all-net-v1.0.57-release.apk`, 34,675,907 bytes,
+SHA-256 `2dfc775eabab0b479c64e98a9cd525c1c1ecd6a692c7c38976c14b10cee46d46`
+(versionCode 58 / versionName 1.0.57); prior artifacts including
+`bd-all-net-v1.0.56-release.apk`, `bd-all-net-v1.0.55-release.apk`,
 `bd-all-net-v1.0.53-release.apk` and older are kept.
+
+v1.0.57 locked config filename preservation and duplicate import fix:
+- Password-protected `.bd` exports now embed the exact original display name
+  inside the AES-256-GCM encrypted payload metadata; it is authenticated with
+  the profiles and never stored in plaintext in the header.
+- Importing a locked config restores that original filename/display name after
+  successful password verification and decryption, preserving the extension,
+  spaces, capitalization, dots, brackets and other special characters instead
+  of falling back to renamed/numeric/timestamp names.
+- Older exported `.bd` files without filename metadata remain fully compatible:
+  they still decrypt with version 1/v2 formats and fall back to the selected
+  file's display name.
+- Duplicate locked-config imports are skipped using profile content identity
+  independent of storage ID and file label; existing entries keep their
+  original display name and are never overwritten or renamed. Existing unlocked
+  profiles do not block locked imports.
+- Export dialogs preserve a user-entered `.bd` extension exactly (including
+  uppercase `.BD`) and no longer strip spaces before the extension.
+- Password protection, Hardware ID Lock, Password Only Lock, AES-256-GCM
+  integrity, lock/unlock protections and all UI/features are unchanged; only
+  BackupManager, ProfileRepository, Profile, AppRoot, ServersScreen and
+  BackupDialogs changed. Compile PASS; on-device runtime validation NOT TESTED /
+  BLOCKED from Termux (no adb/device transport).
 
 v1.0.56 connectivity stability and false-disconnect fix:
 - Root cause fixed: underlying network callback changes no longer tear down

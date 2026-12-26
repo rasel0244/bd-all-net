@@ -140,7 +140,7 @@ fun AppRoot(
             val result = importMutex.withLock {
                 withContext(Dispatchers.IO) {
                     runCatching {
-                        val backupFileName = BackupManager.displayName(context, uri)
+                        val selectedDisplayName = BackupManager.displayName(context, uri)
                             .substringAfterLast('/')
                             .ifBlank { "backup.bd" }
                         val bytes = BackupManager.readBytes(context, uri)
@@ -148,11 +148,18 @@ fun AppRoot(
                         if (backup.profiles.isEmpty()) {
                             throw BackupException("This backup does not contain any server profiles.")
                         }
+                        // Prefer the exact export display name stored inside the
+                        // encrypted metadata; old backups without it keep using
+                        // the selected file name for backward compatibility.
+                        val restoredFileName = BackupManager.resolveImportedFileName(
+                            backup.originalFileName,
+                            selectedDisplayName
+                        )
                         val prepared = backup.profiles.map { profile ->
                             profile.copy(
                                 locked = true,
                                 lockMode = backup.mode.name,
-                                lockFileName = backupFileName
+                                lockFileName = restoredFileName
                             )
                         }
                         val outcome = ProfileRepository.importLockedProfiles(prepared)
@@ -176,7 +183,8 @@ fun AppRoot(
         uri: Uri,
         password: String,
         mode: BackupSecurityMode,
-        hardwareId: String?
+        hardwareId: String?,
+        originalFileName: String
     ) {
         importNotice = null
         exporting = true
@@ -193,7 +201,13 @@ fun AppRoot(
                         }
                         val lockedExcluded = all.size - exportable
                         val plain = ProfileRepository.exportJson()
-                        val encrypted = BackupManager.encrypt(plain, password, mode, hardwareId)
+                        val encrypted = BackupManager.encrypt(
+                            plain,
+                            password,
+                            mode,
+                            hardwareId,
+                            originalFileName
+                        )
                         BackupManager.writeBytes(context, uri, encrypted)
                         BackupExportOutcome(
                             bytes = encrypted.size,
@@ -344,8 +358,8 @@ fun AppRoot(
                     onDismissImportNotice = { importNotice = null },
                     onImportUri = { uri -> routeImportUri(uri) },
                     onImportText = { text -> importText(text) },
-                    onExportUri = { uri, password, mode, hardwareId ->
-                        exportBackup(uri, password, mode, hardwareId)
+                    onExportUri = { uri, password, mode, hardwareId, originalFileName ->
+                        exportBackup(uri, password, mode, hardwareId, originalFileName)
                     }
                 )
                 else -> LogsScreen()

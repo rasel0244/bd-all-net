@@ -94,7 +94,7 @@ fun ServersScreen(
     onDismissImportNotice: () -> Unit = {},
     onImportUri: (Uri) -> Unit = {},
     onImportText: (String) -> Unit = {},
-    onExportUri: (Uri, String, BackupSecurityMode, String?) -> Unit = { _, _, _, _ -> }
+    onExportUri: (Uri, String, BackupSecurityMode, String?, String) -> Unit = { _, _, _, _, _ -> }
 ) {
     var editing by remember { mutableStateOf<Profile?>(null) }
     var creating by remember { mutableStateOf(false) }
@@ -102,6 +102,7 @@ fun ServersScreen(
     var pasteOpen by remember { mutableStateOf(false) }
     var exportPasswordOpen by remember { mutableStateOf(false) }
     var pendingExportPassword by remember { mutableStateOf<String?>(null) }
+    var pendingExportFileName by remember { mutableStateOf("") }
     var lockedInfo by remember { mutableStateOf<Profile?>(null) }
     var blockedEdit by remember { mutableStateOf<Profile?>(null) }
     var pendingExportMode by remember { mutableStateOf(BackupSecurityMode.PASSWORD_ONLY) }
@@ -119,10 +120,11 @@ fun ServersScreen(
         val password = pendingExportPassword
         val mode = pendingExportMode
         val hardwareId = pendingExportHardwareId
+        val originalFileName = pendingExportFileName
         pendingExportPassword = null
         pendingExportHardwareId = null
         if (uri != null && password != null) {
-            onExportUri(uri, password, mode, hardwareId)
+            onExportUri(uri, password, mode, hardwareId, originalFileName)
         }
     }
 
@@ -298,6 +300,7 @@ fun ServersScreen(
                 pendingExportPassword = password
                 pendingExportMode = mode
                 pendingExportHardwareId = hardwareId
+                pendingExportFileName = fileName
                 exportLauncher.launch(fileName)
             }
         )

@@ -123,28 +123,56 @@ object ProfileRepository {
     /**
      * Append locked profiles imported from an encrypted `.bd` backup.
      *
-     * Every import always creates separate new entries with fresh unique IDs;
-     * importing the same `.bd` file multiple times never deduplicates, matches
-     * or overwrites any existing profile (unlocked or locked). Every entry
-     * keeps its decrypted profile data for internal VPN use plus full locked
-     * protection: lock flag, lock mode, original `.bd` file name and expiry.
+     * New profiles get fresh unique IDs and full locked protection (lock flag,
+     * lock mode, restored original `.bd` display name and expiry). A profile
+     * already imported as locked with the same server configuration is skipped
+     * as a duplicate; its existing entry and display name are left untouched.
+     * Existing unlocked profiles never block a locked import.
      */
     fun importLockedProfiles(parsed: List<Profile>): VdnsImportOutcome {
         load()
         if (parsed.isEmpty()) return VdnsImportOutcome(added = emptyList(), duplicates = emptyList())
         val knownIds = _profiles.value.mapTo(mutableSetOf()) { it.id }
-        val added = parsed.map { profile ->
+        val knownLockedKeys = _profiles.value.asSequence()
+            .filter { it.locked }
+            .map { lockedContentKey(it) }
+            .toMutableSet()
+        val added = mutableListOf<Profile>()
+        val duplicates = mutableListOf<String>()
+        parsed.forEach { profile ->
+            val key = lockedContentKey(profile)
+            if (!knownLockedKeys.add(key)) {
+                duplicates += profile.lockedFileLabel
+                return@forEach
+            }
             var newId = UUID.randomUUID().toString()
             while (!knownIds.add(newId)) {
                 newId = UUID.randomUUID().toString()
             }
-            profile.copy(id = newId, locked = true)
+            added += profile.copy(id = newId, locked = true)
         }
-        val list = _profiles.value + added
-        _profiles.value = list
-        if (_activeId.value == null) setActive(added.first().id)
-        persist(list)
-        return VdnsImportOutcome(added = added, duplicates = emptyList())
+        if (added.isNotEmpty()) {
+            val list = _profiles.value + added
+            _profiles.value = list
+            if (_activeId.value == null) setActive(added.first().id)
+            persist(list)
+        }
+        return VdnsImportOutcome(added = added, duplicates = duplicates)
+    }
+
+    /**
+     * Identity of a locked backup profile independent of storage-only fields:
+     * the id is regenerated on import, and the file label may differ if the
+     * selected file was renamed outside the app. The restored original display
+     * name is therefore never allowed to defeat duplicate detection.
+     */
+    private fun lockedContentKey(profile: Profile): String {
+        val obj = profile.toJson()
+        obj.remove("id")
+        obj.remove("locked")
+        obj.remove("lockMode")
+        obj.remove("lockFileName")
+        return obj.toString()
     }
 
     private fun persist(list: List<Profile>) {

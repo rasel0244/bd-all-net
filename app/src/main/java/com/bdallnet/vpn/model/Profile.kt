@@ -185,7 +185,7 @@ data class Profile(
 
     /** Safe visible label for a locked backup entry (never a server name). */
     val lockedFileLabel: String
-        get() = lockFileName.trim().substringAfterLast('/').ifBlank { "locked-config.bd" }
+        get() = lockFileName.substringAfterLast('/').ifBlank { "locked-config.bd" }
 
     val hasExpiry: Boolean get() = expiresAt > 0L
 

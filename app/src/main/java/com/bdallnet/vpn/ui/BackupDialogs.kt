@@ -116,12 +116,11 @@ private fun hasInvalidBackupFileNameChars(value: String): Boolean =
 /** Trim and strip a user-typed trailing `.bd` so the extension is added once. */
 fun normalizeBackupFileName(input: String): String {
     val trimmed = input.trim()
-    val withoutExt = if (trimmed.lowercase(Locale.ROOT).endsWith(BackupManager.EXTENSION)) {
-        trimmed.dropLast(BackupManager.EXTENSION.length).trimEnd()
+    return if (trimmed.lowercase(Locale.ROOT).endsWith(BackupManager.EXTENSION)) {
+        trimmed.dropLast(BackupManager.EXTENSION.length)
     } else {
         trimmed
     }
-    return withoutExt
 }
 
 /** Returns a user-facing problem for an invalid backup file name, or null. */
@@ -138,9 +137,19 @@ fun validateBackupFileName(input: String): String? {
     return null
 }
 
-/** Final filename (always ending in `.bd`) passed to Android's folder picker. */
-fun backupFileNameWithExtension(input: String): String =
-    normalizeBackupFileName(input) + BackupManager.EXTENSION
+/**
+ * Final filename passed to Android's folder picker. Keeps the user's exact
+ * spaces, capitalization, special characters and `.bd` extension casing; only
+ * appends `.bd` when no extension suffix is present, never duplicating it.
+ */
+fun backupFileNameWithExtension(input: String): String {
+    val trimmed = input.trim()
+    return if (trimmed.lowercase(Locale.ROOT).endsWith(BackupManager.EXTENSION)) {
+        trimmed
+    } else {
+        trimmed + BackupManager.EXTENSION
+    }
+}
 
 /**
  * Export dialog for `.bd` configuration backups.

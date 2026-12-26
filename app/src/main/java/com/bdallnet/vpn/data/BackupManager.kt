@@ -29,7 +29,9 @@ data class ParsedBackup(
     val profiles: List<Profile>,
     val activeId: String?,
     val mode: BackupSecurityMode = BackupSecurityMode.PASSWORD_ONLY,
-    val hardwareId: String? = null
+    val hardwareId: String? = null,
+    /** Original export display name stored inside the encrypted payload (v2+). */
+    val originalFileName: String? = null
 )
 
 /**
@@ -79,6 +81,10 @@ object BackupManager {
     private const val MAX_HW_BYTES = 128
     private const val MAX_FILE_BYTES = 4 * 1024 * 1024
     private const val MAX_PROFILES = 500
+    private const val MAX_FILE_NAME_CHARS = 255
+
+    /** Authenticated, encrypted JSON metadata key holding the export file name. */
+    private const val KEY_BACKUP_FILE_NAME = "backupFileName"
 
     private val random = SecureRandom()
 
@@ -110,6 +116,33 @@ object BackupManager {
             ?: "backup$EXTENSION"
     }
 
+    /**
+     * Pick the locked-config display name to restore after decryption.
+     *
+     * A file exported by this version carries its exact original display name
+     * inside the encrypted payload; prefer it over the possibly renamed file
+     * currently selected from storage. Legacy backups without metadata keep
+     * using the selected file's display name.
+     */
+    fun resolveImportedFileName(originalFileName: String?, selectedDisplayName: String): String {
+        val fallback = sanitizeDisplayName(selectedDisplayName) ?: "backup$EXTENSION"
+        return sanitizeDisplayName(originalFileName) ?: fallback
+    }
+
+    /**
+     * Keep spaces, capitalization, dots, brackets and other special characters
+     * exactly as exported, while rejecting path components and control chars.
+     */
+    private fun sanitizeDisplayName(raw: String?): String? {
+        val value = raw?.takeIf { it.isNotBlank() } ?: return null
+        if (value.length > MAX_FILE_NAME_CHARS) return null
+        if (value == "." || value == "..") return null
+        if (value.any { it.code < 0x20 || it.code == 0x7F || it == '/' || it == '\\' }) {
+            return null
+        }
+        return value
+    }
+
     /** Export passwords must be at least 8 characters; there is no confirm field. */
     fun validatePassword(password: String): String? {
         if (password.length < MIN_PASSWORD_LENGTH) {
@@ -122,7 +155,8 @@ object BackupManager {
         plainJson: String,
         password: String,
         mode: BackupSecurityMode = BackupSecurityMode.PASSWORD_ONLY,
-        hardwareId: String? = null
+        hardwareId: String? = null,
+        originalFileName: String? = null
     ): ByteArray {
         if (password.length < MIN_PASSWORD_LENGTH) {
             throw BackupException("Password must be at least $MIN_PASSWORD_LENGTH characters.")
@@ -146,6 +180,7 @@ object BackupManager {
             BackupSecurityMode.PASSWORD_ONLY -> MODE_PASSWORD_ONLY
         }
 
+        val payload = embedOriginalFileName(plainJson, originalFileName)
         val salt = ByteArray(SALT_LEN).also { random.nextBytes(it) }
         val nonce = ByteArray(NONCE_LEN).also { random.nextBytes(it) }
 
@@ -177,7 +212,7 @@ object BackupManager {
                 GCMParameterSpec(128, nonce)
             )
             cipher.updateAAD(header)
-            val ciphertext = cipher.doFinal(plainJson.toByteArray(Charsets.UTF_8))
+            val ciphertext = cipher.doFinal(payload.toByteArray(Charsets.UTF_8))
             val out = ByteArrayOutputStream(header.size + ciphertext.size)
             out.write(header)
             out.write(ciphertext)
@@ -189,6 +224,22 @@ object BackupManager {
         } finally {
             passwordBytes.fill(0)
             key?.fill(0)
+        }
+    }
+
+    /**
+     * Store the exact original display name inside the encrypted JSON payload.
+     * It is therefore authenticated by AES-GCM along with the profiles and is
+     * never present in plaintext in the file header.
+     */
+    private fun embedOriginalFileName(plainJson: String, originalFileName: String?): String {
+        val name = originalFileName?.takeIf { it.isNotBlank() } ?: return plainJson
+        return try {
+            val root = JSONObject(plainJson)
+            root.put(KEY_BACKUP_FILE_NAME, name)
+            root.toString(2)
+        } catch (_: Throwable) {
+            plainJson
         }
     }
 
@@ -411,7 +462,13 @@ object BackupManager {
             }
         }
         val activeId = root.optString("activeId").takeIf { it.isNotBlank() }
-        return ParsedBackup(profiles = profiles, activeId = activeId)
+        val originalFileName = root.optString(KEY_BACKUP_FILE_NAME)
+            .takeIf { it.isNotBlank() }
+        return ParsedBackup(
+            profiles = profiles,
+            activeId = activeId,
+            originalFileName = originalFileName
+        )
     }
 
     /** PBKDF2-HMAC-SHA256 implemented with Mac for all supported API levels. */
