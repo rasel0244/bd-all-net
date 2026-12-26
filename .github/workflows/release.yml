@@ -85,7 +85,12 @@ jobs:
                   break
           PY
           )
-            if [ -n "$LATEST_MANIFEST_URL" ]; then
+            if [[ "$VERSION" =~ ^1\.0\.([0-9]+)$ ]]; then
+              # BD All Net 1.0.x builds use versionCode = patch + 1
+              # (1.0.51 -> 52, 1.0.53 -> 54), including releases uploaded
+              # before latest.json was attached to the release.
+              VERSION_CODE=$((10#${BASH_REMATCH[1]} + 1))
+            elif [ -n "$LATEST_MANIFEST_URL" ]; then
               LATEST_MANIFEST=$(curl -fsSL "$LATEST_MANIFEST_URL")
               VERSION_CODE=$(python3 - "$LATEST_MANIFEST" <<'PY'
           import json, sys
@@ -217,20 +222,151 @@ jobs:
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           set -euo pipefail
+          # Reuse an existing release for this tag (published, draft, or
+          # previously created) without recreating the tag or touching any
+          # other release. Only mark it published/latest after all assets have
+          # been uploaded and verified.
           if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; refusing to overwrite." >&2
-            exit 1
-          fi
-          args=(release create "$TAG" release-assets/* \
-            --repo "$REPOSITORY" \
-            --title "BD All Net $VERSION_NAME" \
-            --notes "Signed release APK for BD All Net $VERSION_NAME (versionCode $VERSION_CODE). SHA-256 checksums and latest.json are attached.")
-          if [[ "$VERSION_NAME" == *-* ]]; then
-            args+=(--prerelease)
+            echo "Release $TAG already exists; reusing it without recreating the release or tag."
           else
-            args+=(--latest)
+            echo "Release $TAG does not exist; creating it as a draft first."
+            gh release create "$TAG" \
+              --repo "$REPOSITORY" \
+              --draft \
+              --title "BD All Net $VERSION_NAME" \
+              --notes "Signed release APK for BD All Net $VERSION_NAME (versionCode $VERSION_CODE). SHA-256 checksums and latest.json are attached."
           fi
-          gh "${args[@]}"
+
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
+          shopt -s nullglob
+          assets=(release-assets/*)
+          [ "${#assets[@]}" -gt 0 ] || { echo "No release assets generated" >&2; exit 1; }
+
+          gh release view "$TAG" --repo "$REPOSITORY" --json assets > "$WORK/assets.json"
+
+          UPLOADED=0
+          SKIPPED=0
+          REPLACED=0
+          for asset in "${assets[@]}"; do
+            name=$(basename "$asset")
+            local_sha=$(sha256sum "$asset" | awk '{print $1}')
+            local_size=$(stat -c %s "$asset")
+
+            # List all remote assets with this exact name (including any
+            # pre-existing duplicate names) so we can compare or replace safely.
+            existing=$(python3 - "$WORK/assets.json" "$name" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          for item in data.get("assets", []):
+              if item.get("name") == sys.argv[2]:
+                  digest = item.get("digest") or ""
+                  if digest.startswith("sha256:"):
+                      digest = digest[7:]
+                  print(f"{item.get('id', '')}\t{item.get('size', '')}\t{digest}")
+          PY
+          )
+
+            matches=0
+            if [ -n "$existing" ]; then
+              count=$(printf '%s\n' "$existing" | wc -l | tr -d ' ')
+              remote_size=$(printf '%s\n' "$existing" | head -n 1 | cut -f2)
+              remote_digest=$(printf '%s\n' "$existing" | head -n 1 | cut -f3)
+              if [ "$count" = "1" ] && [ "$remote_size" = "$local_size" ]; then
+                if [ -n "$remote_digest" ]; then
+                  [ "$remote_digest" = "$local_sha" ] && matches=1
+                else
+                  asset_id=$(printf '%s\n' "$existing" | head -n 1 | cut -f1)
+                  if gh api "repos/$REPOSITORY/releases/assets/$asset_id" \
+                    -H "Accept: application/octet-stream" > "$WORK/remote-$name" 2>/dev/null; then
+                    [ "$(sha256sum "$WORK/remote-$name" | awk '{print $1}')" = "$local_sha" ] && matches=1
+                  fi
+                fi
+              fi
+            fi
+
+            if [ "$matches" = "1" ]; then
+              echo "Asset $name already matches the remote release; skipping."
+              SKIPPED=$((SKIPPED + 1))
+              continue
+            fi
+
+            if [ -n "$existing" ]; then
+              echo "Asset $name exists but differs or is duplicated; removing old asset(s) before upload."
+              while IFS=$'\t' read -r asset_id _rest; do
+                [ -n "$asset_id" ] || continue
+                gh api -X DELETE "repos/$REPOSITORY/releases/assets/$asset_id" >/dev/null
+              done <<< "$existing"
+              REPLACED=$((REPLACED + 1))
+            else
+              echo "Asset $name is missing from the remote release; uploading it."
+            fi
+
+            upload_ok=0
+            for attempt in 1 2 3 4 5; do
+              if gh release upload "$TAG" "$asset" --repo "$REPOSITORY" --clobber; then
+                upload_ok=1
+                break
+              fi
+              echo "Upload attempt $attempt failed for $name; retrying..." >&2
+              # Remove any half-registered asset before retrying.
+              gh release view "$TAG" --repo "$REPOSITORY" --json assets > "$WORK/assets.json" || true
+              while IFS=$'\t' read -r retry_id _rest; do
+                [ -n "$retry_id" ] || continue
+                gh api -X DELETE "repos/$REPOSITORY/releases/assets/$retry_id" >/dev/null || true
+              done < <(python3 - "$WORK/assets.json" "$name" <<'PY'
+          import json, sys
+          try:
+              data = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception:
+              data = {}
+          for item in data.get("assets", []):
+              if item.get("name") == sys.argv[2]:
+                  print(f"{item.get('id', '')}\t")
+          PY
+          )
+              sleep $((attempt * 5))
+            done
+            [ "$upload_ok" = "1" ] || { echo "Failed to upload $name" >&2; exit 1; }
+            UPLOADED=$((UPLOADED + 1))
+
+            # Refresh the asset snapshot after each upload.
+            gh release view "$TAG" --repo "$REPOSITORY" --json assets > "$WORK/assets.json"
+          done
+
+          # Verify every generated asset exists exactly once and re-download it
+          # to confirm the remote bytes match the newly built assets.
+          gh release view "$TAG" --repo "$REPOSITORY" --json assets > "$WORK/assets-final.json"
+          for asset in "${assets[@]}"; do
+            name=$(basename "$asset")
+            asset_id=$(python3 - "$WORK/assets-final.json" "$name" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          matches = [item for item in data.get("assets", []) if item.get("name") == sys.argv[2]]
+          if len(matches) != 1:
+              raise SystemExit(f"Expected exactly one remote asset named {sys.argv[2]}, found {len(matches)}")
+          print(matches[0].get("id", ""))
+          PY
+          )
+            [ -n "$asset_id" ] || { echo "Missing asset id for $name" >&2; exit 1; }
+            gh api "repos/$REPOSITORY/releases/assets/$asset_id" \
+              -H "Accept: application/octet-stream" > "$WORK/verify-$name"
+            local_sha=$(sha256sum "$asset" | awk '{print $1}')
+            remote_sha=$(sha256sum "$WORK/verify-$name" | awk '{print $1}')
+            [ "$local_sha" = "$remote_sha" ] || { echo "Remote verification failed for $name" >&2; exit 1; }
+            [ "$(stat -c %s "$asset")" = "$(stat -c %s "$WORK/verify-$name")" ] || {
+              echo "Remote size verification failed for $name" >&2
+              exit 1
+            }
+          done
+
+          # Publish (or update) the target release only after assets are verified.
+          if [[ "$VERSION_NAME" == *-* ]]; then
+            gh release edit "$TAG" --repo "$REPOSITORY" --draft=false --prerelease
+          else
+            gh release edit "$TAG" --repo "$REPOSITORY" --draft=false --latest
+          fi
+          echo "Release $TAG ready: uploaded $UPLOADED asset(s), replaced $REPLACED asset(s), skipped $SKIPPED matching asset(s); all remote assets verified."
 
       - name: Remove temporary signing material
         if: always()
