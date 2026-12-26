@@ -1,10 +1,10 @@
 package com.bdallnet.vpn.update
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -122,9 +122,7 @@ object UpdateManager {
         if (!apk.isFile) {
             return "Downloaded update is missing. Tap Check for Updates again."
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
+        if (!context.packageManager.canRequestPackageInstalls()) {
             val opened = runCatching {
                 context.startActivity(
                     Intent(
@@ -152,6 +150,7 @@ object UpdateManager {
         val intent = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, "application/vnd.android.package-archive")
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .apply { clipData = ClipData.newRawUri("apk", uri) }
         return try {
             context.startActivity(intent)
             "Update v${versionName.ifBlank { BuildConfig.VERSION_NAME }} downloaded and verified. Opening Android installer…"
@@ -279,12 +278,7 @@ object UpdateManager {
 
     private fun validateApk(context: Context, apk: File, info: UpdateInfo) {
         val pm = context.packageManager
-        val signFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            PackageManager.GET_SIGNING_CERTIFICATES
-        } else {
-            @Suppress("DEPRECATION")
-            PackageManager.GET_SIGNATURES
-        }
+        val signFlags = PackageManager.GET_SIGNING_CERTIFICATES
         val archive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageArchiveInfo(apk.absolutePath, PackageManager.PackageInfoFlags.of(signFlags.toLong()))
         } else {
@@ -294,19 +288,22 @@ object UpdateManager {
         if (archive.packageName != context.packageName) {
             throw IOException("Update package name mismatch (${archive.packageName})")
         }
-        val archiveCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            archive.longVersionCode
-        } else {
-            @Suppress("DEPRECATION")
-            archive.versionCode.toLong()
-        }
+        val archiveCode = archive.longVersionCode
         if (archiveCode != info.versionCode.toLong()) {
             throw IOException("Update versionCode mismatch ($archiveCode != ${info.versionCode})")
         }
         if (archive.versionName != info.versionName) {
             throw IOException("Update versionName mismatch (${archive.versionName} != ${info.versionName})")
         }
-        val installed = pm.getPackageInfo(context.packageName, signFlags)
+        val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(
+                context.packageName,
+                PackageManager.PackageInfoFlags.of(signFlags.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(context.packageName, signFlags)
+        }
         val installedSigners = digestSigners(installed)
         val archiveSigners = digestSigners(archive)
         if (installedSigners.isNotEmpty() && archiveSigners.isNotEmpty() &&
@@ -316,13 +313,8 @@ object UpdateManager {
         }
     }
 
-    @Suppress("DEPRECATION")
     private fun digestSigners(info: PackageInfo): Set<String> {
-        val signatures: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            info.signingInfo?.apkContentsSigners
-        } else {
-            info.signatures
-        }
+        val signatures = info.signingInfo?.apkContentsSigners
         return signatures?.map { signature ->
             val digest = MessageDigest.getInstance("SHA-256")
             digest.digest(signature.toByteArray()).joinToString("") { "%02x".format(it) }

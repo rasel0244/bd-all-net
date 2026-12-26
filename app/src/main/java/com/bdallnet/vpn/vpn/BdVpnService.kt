@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.net.VpnService
 import android.os.Build
@@ -351,11 +352,27 @@ class BdVpnService : VpnService() {
         return true
     }
 
+    /**
+     * Android 14+ requires a foreground-service type; we declare and start the
+     * VPN notification as `specialUse` (matching the manifest). Older releases
+     * keep the two-argument call they support.
+     */
+    private fun startVpnForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
-                startForeground(
-                    NOTIFICATION_ID,
+                startVpnForeground(
                     buildNotification(
                         "Disconnecting…",
                         VpnStatus.serverName.value.ifBlank { "Closing tunnel" }
@@ -369,8 +386,7 @@ class BdVpnService : VpnService() {
                 val profile = ProfileRepository.find(profileId)
                 if (profile == null) {
                     LogStore.error("Profile not found")
-                    startForeground(
-                        NOTIFICATION_ID,
+                    startVpnForeground(
                         buildNotification("Disconnecting…", "Closing tunnel")
                     )
                     requestDisconnect(null)
@@ -390,7 +406,7 @@ class BdVpnService : VpnService() {
                         VpnStatus.serverName.value.ifBlank { profile.name }
                     else -> profile.name
                 }
-                startForeground(NOTIFICATION_ID, buildNotification(title, text))
+                startVpnForeground(buildNotification(title, text))
                 requestConnect(profile)
                 return START_NOT_STICKY
             }
@@ -406,8 +422,7 @@ class BdVpnService : VpnService() {
             session != null && VpnStatus.phase.value == VpnPhase.CONNECTED
         }
         if (connected) {
-            startForeground(
-                NOTIFICATION_ID,
+            startVpnForeground(
                 buildNotification("Connected", VpnStatus.serverName.value)
             )
         } else {
@@ -1193,7 +1208,6 @@ class BdVpnService : VpnService() {
     }
 
     private fun channel(): NotificationChannel? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
         val manager = getSystemService(NotificationManager::class.java) ?: return null
         val existing = manager.getNotificationChannel(CHANNEL_ID)
         if (existing != null) return existing
@@ -1217,21 +1231,12 @@ class BdVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val stopIntent = Intent(this, BdVpnService::class.java).setAction(ACTION_DISCONNECT)
-        val stop = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            PendingIntent.getForegroundService(
-                this,
-                1,
-                stopIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-        } else {
-            PendingIntent.getService(
-                this,
-                1,
-                stopIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-        }
+        val stop = PendingIntent.getForegroundService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_vpn)
             .setLargeIcon(notificationLargeIcon)
@@ -1241,6 +1246,7 @@ class BdVpnService : VpnService() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(0, "Disconnect", stop)
             .build()
     }

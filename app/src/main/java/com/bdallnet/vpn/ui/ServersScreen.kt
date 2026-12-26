@@ -44,6 +44,7 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -1050,7 +1051,7 @@ fun ProfileEditorDialog(
                         label = { Text("Protocol") },
                         trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = protocolMenu) },
                         modifier = Modifier
-                            .menuAnchor()
+                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                             .fillMaxWidth(),
                         colors = fieldColors()
                     )
@@ -1185,7 +1186,7 @@ private fun TransportFields(draft: Profile, update: (Profile.() -> Profile) -> U
             label = { Text("Transport security") },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = securityMenu) },
             modifier = Modifier
-                .menuAnchor()
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
             colors = fieldColors()
         )
@@ -1230,7 +1231,7 @@ private fun VmessSecurityField(
             label = { Text("VMess security") },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = menu) },
             modifier = Modifier
-                .menuAnchor()
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
             colors = fieldColors()
         )
@@ -1305,7 +1306,7 @@ private fun SlowDnsSettingsFields(
             label = { Text("DNS Resolver") },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = resolverMenu) },
             modifier = Modifier
-                .menuAnchor()
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
             colors = fieldColors()
         )
@@ -1399,7 +1400,7 @@ private fun SlowDnsSettingsFields(
             label = { Text("DNS Type") },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = typeMenu) },
             modifier = Modifier
-                .menuAnchor()
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
             colors = fieldColors()
         )

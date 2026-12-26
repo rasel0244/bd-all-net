@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.model.DnsType
 import com.bdallnet.vpn.model.Profile
@@ -145,6 +146,9 @@ object SlowDnsProbe {
     private val monitorLock = Any()
     private var monitoringStarted = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val trackedNetworksLock = Any()
+    /** Networks currently reported by our non-VPN NetworkCallback (Android 12+ allNetworks replacement). */
+    private val trackedNetworks = LinkedHashSet<Network>()
     private var lastNetworkFingerprint: String? = null
 
     /** BdVpnService registers VpnService.protect(DatagramSocket) here. */
@@ -949,6 +953,25 @@ object SlowDnsProbe {
     }
 
     /**
+     * Replacement for the deprecated ConnectivityManager.allNetworks on API 31+.
+     * Uses the networks tracked by our non-VPN callback plus the active network;
+     * falls back to the platform list on Android 9-11 and during the brief
+     * window before the first callback arrives.
+     */
+    @Suppress("DEPRECATION")
+    private fun currentNetworks(cm: ConnectivityManager): List<Network> {
+        val active = runCatching { cm.activeNetwork }.getOrNull()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val tracked = synchronized(trackedNetworksLock) {
+                if (trackedNetworks.isEmpty()) null else trackedNetworks.toList()
+            }
+            if (tracked != null) return (listOfNotNull(active) + tracked).distinct()
+        }
+        val legacy = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+        return (listOfNotNull(active) + legacy).distinct()
+    }
+
+    /**
      * Read non-VPN Android networks and their LinkProperties DNS servers.
      * VPN/TUN transports (including this app's own tun0) are always excluded so
      * resolver probes and bootstrap lookups can never loop back into the VPN.
@@ -958,7 +981,7 @@ object SlowDnsProbe {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return emptyList()
             val active = runCatching { cm.activeNetwork }.getOrNull()
-            val all = runCatching { cm.allNetworks.toList() }.getOrDefault(emptyList())
+            val all = currentNetworks(cm)
             val result = mutableListOf<UnderlyingNetwork>()
             for (network in (listOfNotNull(active) + all).distinct()) {
                 val caps = cm.getNetworkCapabilities(network) ?: continue
@@ -1032,20 +1055,25 @@ object SlowDnsProbe {
             if (monitoringStarted) return
             val app = context.applicationContext
             val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            synchronized(trackedNetworksLock) { trackedNetworks.clear() }
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    synchronized(trackedNetworksLock) { trackedNetworks.add(network) }
                     notifyNetworkChanged(app, "underlying network available")
                 }
 
                 override fun onLost(network: Network) {
+                    synchronized(trackedNetworksLock) { trackedNetworks.remove(network) }
                     notifyNetworkChanged(app, "underlying network lost")
                 }
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    synchronized(trackedNetworksLock) { trackedNetworks.add(network) }
                     notifyNetworkChanged(app, "underlying link/DNS changed")
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    synchronized(trackedNetworksLock) { trackedNetworks.add(network) }
                     notifyNetworkChanged(app, "underlying capabilities changed")
                 }
             }
@@ -1070,6 +1098,7 @@ object SlowDnsProbe {
             networkCallback = null
             monitoringStarted = false
             lastNetworkFingerprint = null
+            synchronized(trackedNetworksLock) { trackedNetworks.clear() }
             if (cb != null) {
                 val cm = context.applicationContext
                     .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -1100,7 +1129,7 @@ object SlowDnsProbe {
             val parts = mutableListOf<String>()
             // Exclude VPN/TUN networks: our own tunnel must not look like a
             // carrier/Wi-Fi change and cause a reconnect loop.
-            for (network in cm.allNetworks.sortedBy { it.toString() }) {
+            for (network in currentNetworks(cm).sortedBy { it.toString() }) {
                 val caps = cm.getNetworkCapabilities(network) ?: continue
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue

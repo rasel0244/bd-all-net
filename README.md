@@ -94,11 +94,55 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.57-release.apk`, 34,675,907 bytes,
-SHA-256 `2dfc775eabab0b479c64e98a9cd525c1c1ecd6a692c7c38976c14b10cee46d46`
-(versionCode 58 / versionName 1.0.57); prior artifacts including
-`bd-all-net-v1.0.56-release.apk`, `bd-all-net-v1.0.55-release.apk`,
-`bd-all-net-v1.0.53-release.apk` and older are kept.
+`bd-all-net-v1.0.58-release.apk`, 68,964,271 bytes,
+SHA-256 `fb52b0b77fbe133e1c0b3b1f76814610ebcfe80012bd4087d26cdeee3d67321c`
+(versionCode 59 / versionName 1.0.58); prior artifacts including
+`bd-all-net-v1.0.57-release.apk`, `bd-all-net-v1.0.56-release.apk`,
+`bd-all-net-v1.0.55-release.apk`, `bd-all-net-v1.0.53-release.apk` and older
+are kept.
+
+Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
+(latest stable platform available in the installed Android SDK). The generated
+APK is arm64-v8a only (matching the shipped cores).
+
+v1.0.58 Android 9–17 compatibility:
+- Raised minSdk from 24 to 28 (Android 9) and targetSdk from 34 to 35 while
+  keeping compileSdk 35, package `com.bdallnet.vpn`, the existing release
+  signing configuration and all features/UI. The APK reports minSdk 28,
+  targetSdk 35 and versionCode 59.
+- Foreground VPN service now passes the declared `specialUse` foreground
+  service type explicitly on Android 14+ (`ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE`)
+  and requests immediate notification display; the 2-arg call remains on
+  Android 9–13. `FOREGROUND_SERVICE_SPECIAL_USE`, the `vpn_tunnel` subtype
+  property, notification channel creation and runtime `POST_NOTIFICATIONS`
+  handling (Android 13+) are preserved, and the notification Disconnect action
+  uses an immutable `getForegroundService` PendingIntent.
+- Added Android 11+ `<queries>` for Telegram, package installer and APK/HTTPS
+  `VIEW` intents; APK installation intents include `ClipData` URI grants.
+  SAF/content-resolver import/export and FileProvider cache sharing remain
+  unchanged (no external storage permissions needed).
+- Replaced the deprecated `ConnectivityManager.allNetworks` path on API 31+
+  with networks tracked by the existing non-VPN `NetworkCallback` plus the
+  active network (legacy path retained on Android 9–11); non-VPN filtering and
+  resolver auto-detection behavior are unchanged.
+- Removed dead pre-Android-9 branches and deprecated legacy signature APIs
+  (minSdk 28+ uses `GET_SIGNING_CERTIFICATES`, `longVersionCode` and
+  `signingInfo`); replaced deprecated Compose `menuAnchor()` and guarded
+  `canRequestPackageInstalls()` directly. Added `dataExtractionRules` and
+  `fullBackupContent="false"` to keep the existing `allowBackup=false` policy
+  on Android 12+.
+- UI edge-to-edge on Android 15+ relies on existing `Scaffold` window insets,
+  `navigationBarsPadding()` and `statusBarsPadding()`; no visual redesign.
+- Verification: Gradle release build PASS, lintRelease 0 errors, `apksigner`
+  v2 PASS with signer cert `acfc3a7c…62d7d`, `aapt2` minSdk 28 / targetSdk 35 /
+  versionCode 59 / versionName 1.0.58 PASS, native ELF LOAD alignment
+  `0x4000`/`0x10000` (16 KB compatible) PASS. Native libraries are extracted
+  on install (`useLegacyPackaging=true`); with minSdk 28 AGP stores DEX
+  uncompressed (Android 9+ ART supports this), which increases APK size.
+  Compile-time lint checks API-level compatibility across Android 9–17;
+  on-device installation/runtime validation on physical Android 9–17 devices
+  is NOT TESTED / BLOCKED from Termux (no adb/device transport). Backup before
+  edits: `bd-all-net-backups/v1058-android-compat-20261226T192431Z/`.
 
 v1.0.57 locked config filename preservation and duplicate import fix:
 - Password-protected `.bd` exports now embed the exact original display name

@@ -18,7 +18,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--version-code", required=True, type=int)
     parser.add_argument("--tag", required=True, help="Git tag, e.g. v1.0.1")
     parser.add_argument("--repository", required=True, help="owner/repo")
-    parser.add_argument("--min-sdk", type=int, default=24)
+    parser.add_argument("--min-sdk", type=int, default=28)
     parser.add_argument("--notes", default="")
     parser.add_argument("--out-dir", required=True)
     return parser.parse_args()

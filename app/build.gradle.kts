@@ -39,8 +39,8 @@ android {
     // The shipped cores (Xray, dnstt) are arm64-v8a binaries.
     defaultConfig {
         applicationId = "com.bdallnet.vpn"
-        minSdk = 24
-        targetSdk = 34
+        minSdk = 28
+        targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "CORE_VERSION", "\"Xray 26.12.22 / dnstt / HC\"")
