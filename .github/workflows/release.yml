@@ -222,59 +222,216 @@ jobs:
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           set -euo pipefail
-          # Reuse an existing release for this tag (published, draft, or
-          # previously created) without recreating the tag or touching any
-          # other release. Only mark it published/latest after all assets have
-          # been uploaded and verified.
+          # Reuse an existing release for this tag (published or draft) without
+          # recreating the tag or touching any other release. All release and
+          # asset operations use REST endpoints by release id / asset id, not
+          # the tag-based endpoints that return HTTP 404 for draft releases.
+          # Only mark the release published/latest after every asset has been
+          # uploaded and verified.
           WORK=$(mktemp -d)
           trap 'rm -rf "$WORK"' EXIT
-          find_release_id() {
-            local attempt result
-            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-              gh api "repos/$REPOSITORY/releases?per_page=100" > "$WORK/releases.json"
-              result=$(python3 - "$WORK/releases.json" "$TAG" "$VERSION_NAME" <<'PY'
+          API_RAW="$WORK/api.raw"
+          API_BODY="$WORK/api.body"
+          API_ERR="$WORK/api.err"
+          LAST_STATUS=""
+
+          # Call the GitHub REST API and capture both HTTP status and body so
+          # callers can distinguish 404 (absent) from real failures.
+          api_call() {
+            local method="$1" path="$2"
+            shift 2
+            local rc=0
+            set +e
+            gh api --method "$method" --include "$path" "$@" >"$API_RAW" 2>"$API_ERR"
+            rc=$?
+            set -e
+            LAST_STATUS=$(python3 - "$API_RAW" <<'PY'
+          import re, sys
+          try:
+              raw = open(sys.argv[1], "rb").read()
+          except OSError:
+              raw = b""
+          first = raw.splitlines()[0].decode("latin1", "replace") if raw else ""
+          match = re.match(r"HTTP/\S+\s+(\d{3})", first)
+          print(match.group(1) if match else "")
+          PY
+          )
+            python3 - "$API_RAW" "$API_BODY" <<'PY'
+          import sys
+          try:
+              raw = open(sys.argv[1], "rb").read()
+          except OSError:
+              raw = b""
+          if raw.startswith(b"HTTP/"):
+              for sep in (b"\r\n\r\n", b"\n\n"):
+                  index = raw.find(sep)
+                  if index != -1:
+                      raw = raw[index + len(sep):]
+                      break
+              else:
+                  raw = b""
+          open(sys.argv[2], "wb").write(raw)
+          PY
+            if [ "$rc" -eq 0 ] && [[ "$LAST_STATUS" == 2* ]]; then
+              return 0
+            fi
+            return 1
+          }
+
+          report_api_failure() {
+            local what="$1"
+            echo "$what failed (HTTP ${LAST_STATUS:-unknown})." >&2
+            if [ -s "$API_BODY" ]; then
+              python3 - "$API_BODY" >&2 <<'PY'
+          import sys
+          raw = open(sys.argv[1], "rb").read()
+          try:
+              print(raw.decode("utf-8"))
+          except UnicodeDecodeError:
+              print(raw[:500].decode("utf-8", "replace"))
+          PY
+            fi
+            if [ -s "$API_ERR" ]; then
+              cat "$API_ERR" >&2
+            fi
+          }
+
+          refresh_release() {
+            if api_call GET "repos/$REPOSITORY/releases/$RELEASE_ID"; then
+              cp "$API_BODY" "$WORK/release.json"
+              return 0
+            fi
+            return 1
+          }
+
+          delete_asset() {
+            local asset_id="$1" label="$2"
+            if api_call DELETE "repos/$REPOSITORY/releases/assets/$asset_id"; then
+              echo "Deleted asset $label (id $asset_id)."
+              return 0
+            fi
+            if [ "$LAST_STATUS" = "404" ]; then
+              echo "Asset $label (id $asset_id) already absent (HTTP 404); continuing."
+              return 0
+            fi
+            report_api_failure "Deleting asset $label (id $asset_id)"
+            return 1
+          }
+
+          create_draft_release() {
+            if api_call POST "repos/$REPOSITORY/releases" \
+              -f "tag_name=$TAG" \
+              -f "target_commitish=$GITHUB_SHA" \
+              -f "name=BD All Net $VERSION_NAME" \
+              -f "body=Signed release APK for BD All Net $VERSION_NAME (versionCode $VERSION_CODE). SHA-256 checksums and latest.json are attached." \
+              -F "draft=true" \
+              -F "prerelease=false"; then
+              cp "$API_BODY" "$WORK/created.json"
+              RELEASE_ID=$(python3 - "$WORK/created.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          release_id = data.get("id")
+          if not release_id:
+              raise SystemExit("Draft release creation response has no id")
+          print(release_id)
+          PY
+          ) || return 1
+              [ -n "$RELEASE_ID" ] || return 1
+              cp "$WORK/created.json" "$WORK/release.json"
+              return 0
+            fi
+            return 1
+          }
+
+          RELEASE_ID=""
+          if api_call GET "repos/$REPOSITORY/releases/tags/$TAG"; then
+            cp "$API_BODY" "$WORK/release.json"
+            RELEASE_ID=$(python3 - "$WORK/release.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          release_id = data.get("id")
+          if not release_id:
+              raise SystemExit("Release lookup response has no id")
+          print(release_id)
+          PY
+          )
+            echo "Release $TAG already exists (id $RELEASE_ID); reusing it without recreating the tag."
+          elif [ "$LAST_STATUS" = "404" ]; then
+            echo "No published release for $TAG; checking for an existing draft."
+            page=1
+            while :; do
+              if ! api_call GET "repos/$REPOSITORY/releases?per_page=100&page=$page"; then
+                if [ "$LAST_STATUS" = "404" ]; then
+                  break
+                fi
+                report_api_failure "Listing releases (page $page)"
+                exit 1
+              fi
+              cp "$API_BODY" "$WORK/releases-page.json"
+              result=$(python3 - "$WORK/releases-page.json" "$TAG" "$VERSION_NAME" <<'PY'
           import json, sys
           data = json.load(open(sys.argv[1], encoding="utf-8"))
           tag, version = sys.argv[2], sys.argv[3]
-          matches = [item for item in data if item.get("tag_name") == tag]
-          if not matches:
-              # Newly created drafts can briefly expose an "untagged-..." tag
-              # name; identify them by their title and draft state instead.
-              title = f"BD All Net {version}"
-              matches = [
-                  item for item in data
-                  if item.get("draft") and item.get("name") == title
-              ]
-              matches.sort(key=lambda item: item.get("id", 0), reverse=True)
-          if matches:
-              print(matches[0].get("id", ""))
+          title = f"BD All Net {version}"
+          matches = [
+              item for item in data
+              if item.get("tag_name") == tag
+              or (item.get("draft") and item.get("name") == title)
+          ]
+          matches.sort(
+              key=lambda item: (
+                  item.get("tag_name") != tag,
+                  not item.get("draft", False),
+                  -int(item.get("id", 0)),
+              )
+          )
+          release_id = str(matches[0].get("id", "")) if matches else ""
+          print(f"{release_id}\t{len(data)}")
           PY
           )
-              if [ -n "$result" ]; then
-                printf '%s\n' "$result"
-                return 0
+              result_id=${result%%$'\t'*}
+              page_count=${result##*$'\t'}
+              if [ -n "$result_id" ]; then
+                RELEASE_ID="$result_id"
+                break
               fi
-              sleep 2
+              if [ "$page_count" -lt 100 ]; then
+                break
+              fi
+              page=$((page + 1))
             done
-            return 0
-          }
-          RELEASE_ID=$(find_release_id)
-          if [ -n "$RELEASE_ID" ]; then
-            echo "Release $TAG already exists (id $RELEASE_ID); reusing it without recreating the release or tag."
+            if [ -n "$RELEASE_ID" ]; then
+              echo "Found existing draft release for $TAG (id $RELEASE_ID); reusing it."
+            else
+              echo "Release $TAG does not exist; creating it as a draft."
+              if ! create_draft_release; then
+                report_api_failure "Creating draft release $TAG"
+                exit 1
+              fi
+              echo "Created draft release $TAG (id $RELEASE_ID)."
+            fi
           else
-            echo "Release $TAG does not exist; creating it as a draft first."
-            gh release create "$TAG" \
-              --repo "$REPOSITORY" \
-              --draft \
-              --target "$GITHUB_SHA" \
-              --title "BD All Net $VERSION_NAME" \
-              --notes "Signed release APK for BD All Net $VERSION_NAME (versionCode $VERSION_CODE). SHA-256 checksums and latest.json are attached."
-            RELEASE_ID=$(find_release_id)
-            [ -n "$RELEASE_ID" ] || { echo "Could not locate draft release for $TAG" >&2; exit 1; }
+            report_api_failure "Looking up release tag $TAG"
+            exit 1
           fi
+
           # Draft releases are not returned by /releases/tags/{tag}; use the
-          # release id directly for all reads, uploads and the final publish.
-          gh api "repos/$REPOSITORY/releases/$RELEASE_ID" > "$WORK/release.json"
+          # release id directly for every read, asset operation and publish.
+          if [ ! -f "$WORK/release.json" ]; then
+            if ! refresh_release; then
+              if [ "$LAST_STATUS" = "404" ]; then
+                echo "Release id $RELEASE_ID disappeared (HTTP 404); creating a new draft for $TAG."
+                RELEASE_ID=""
+                if ! create_draft_release; then
+                  report_api_failure "Creating draft release $TAG"
+                  exit 1
+                fi
+              else
+                report_api_failure "Fetching release $RELEASE_ID for $TAG"
+                exit 1
+              fi
+            fi
+          fi
 
           shopt -s nullglob
           assets=(release-assets/*)
@@ -312,9 +469,15 @@ jobs:
                   [ "$remote_digest" = "$local_sha" ] && matches=1
                 else
                   asset_id=$(printf '%s\n' "$existing" | head -n 1 | cut -f1)
-                  if gh api "repos/$REPOSITORY/releases/assets/$asset_id" \
-                    -H "Accept: application/octet-stream" > "$WORK/remote-$name" 2>/dev/null; then
+                  if api_call GET "repos/$REPOSITORY/releases/assets/$asset_id" \
+                    -H "Accept: application/octet-stream"; then
+                    cp "$API_BODY" "$WORK/remote-$name"
                     [ "$(sha256sum "$WORK/remote-$name" | awk '{print $1}')" = "$local_sha" ] && matches=1
+                  elif [ "$LAST_STATUS" = "404" ]; then
+                    echo "Remote asset $asset_id ($name) no longer exists (HTTP 404); uploading it again."
+                  else
+                    report_api_failure "Downloading asset $asset_id ($name) for comparison"
+                    exit 1
                   fi
                 fi
               fi
@@ -330,7 +493,7 @@ jobs:
               echo "Asset $name exists but differs or is duplicated; removing old asset(s) before upload."
               while IFS=$'\t' read -r asset_id _rest; do
                 [ -n "$asset_id" ] || continue
-                gh api -X DELETE "repos/$REPOSITORY/releases/assets/$asset_id" >/dev/null
+                delete_asset "$asset_id" "$name" || exit 1
               done <<< "$existing"
               REPLACED=$((REPLACED + 1))
             else
@@ -339,21 +502,21 @@ jobs:
 
             upload_ok=0
             for attempt in 1 2 3 4 5; do
-              if gh api --method POST \
+              if api_call POST \
                 -H "Accept: application/vnd.github+json" \
                 -H "Content-Type: application/octet-stream" \
                 --input "$asset" \
-                "https://uploads.github.com/repos/$REPOSITORY/releases/$RELEASE_ID/assets?name=$name" >/dev/null; then
+                "https://uploads.github.com/repos/$REPOSITORY/releases/$RELEASE_ID/assets?name=$name"; then
                 upload_ok=1
                 break
               fi
-              echo "Upload attempt $attempt failed for $name; retrying..." >&2
+              echo "Upload attempt $attempt failed for $name (HTTP ${LAST_STATUS:-unknown}); retrying..." >&2
               # Remove any half-registered asset before retrying.
-              gh api "repos/$REPOSITORY/releases/$RELEASE_ID" > "$WORK/release.json" || true
-              while IFS=$'\t' read -r retry_id _rest; do
-                [ -n "$retry_id" ] || continue
-                gh api -X DELETE "repos/$REPOSITORY/releases/assets/$retry_id" >/dev/null || true
-              done < <(python3 - "$WORK/release.json" "$name" <<'PY'
+              if refresh_release; then
+                while IFS=$'\t' read -r retry_id _rest; do
+                  [ -n "$retry_id" ] || continue
+                  delete_asset "$retry_id" "$name" || true
+                done < <(python3 - "$WORK/release.json" "$name" <<'PY'
           import json, sys
           try:
               data = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -364,18 +527,30 @@ jobs:
                   print(f"{item.get('id', '')}\t")
           PY
           )
+              elif [ "$LAST_STATUS" = "404" ]; then
+                echo "Release id $RELEASE_ID not found while cleaning up failed upload (HTTP 404)." >&2
+              else
+                report_api_failure "Refreshing release after failed upload of $name"
+              fi
               sleep $((attempt * 5))
             done
             [ "$upload_ok" = "1" ] || { echo "Failed to upload $name" >&2; exit 1; }
             UPLOADED=$((UPLOADED + 1))
 
             # Refresh the asset snapshot after each upload.
-            gh api "repos/$REPOSITORY/releases/$RELEASE_ID" > "$WORK/release.json"
+            if ! refresh_release; then
+              report_api_failure "Refreshing release $RELEASE_ID after uploading $name"
+              exit 1
+            fi
           done
 
           # Verify every generated asset exists exactly once and re-download it
-          # to confirm the remote bytes match the newly built assets.
-          gh api "repos/$REPOSITORY/releases/$RELEASE_ID" > "$WORK/release-final.json"
+          # by its REST asset id to confirm the remote bytes match the build.
+          if ! refresh_release; then
+            report_api_failure "Fetching final release state for $RELEASE_ID"
+            exit 1
+          fi
+          cp "$WORK/release.json" "$WORK/release-final.json"
           for asset in "${assets[@]}"; do
             name=$(basename "$asset")
             asset_id=$(python3 - "$WORK/release-final.json" "$name" <<'PY'
@@ -388,8 +563,16 @@ jobs:
           PY
           )
             [ -n "$asset_id" ] || { echo "Missing asset id for $name" >&2; exit 1; }
-            gh api "repos/$REPOSITORY/releases/assets/$asset_id" \
-              -H "Accept: application/octet-stream" > "$WORK/verify-$name"
+            if ! api_call GET "repos/$REPOSITORY/releases/assets/$asset_id" \
+              -H "Accept: application/octet-stream"; then
+              if [ "$LAST_STATUS" = "404" ]; then
+                echo "Uploaded asset $name (id $asset_id) is missing (HTTP 404)." >&2
+              else
+                report_api_failure "Downloading uploaded asset $name (id $asset_id) for verification"
+              fi
+              exit 1
+            fi
+            cp "$API_BODY" "$WORK/verify-$name"
             local_sha=$(sha256sum "$asset" | awk '{print $1}')
             remote_sha=$(sha256sum "$WORK/verify-$name" | awk '{print $1}')
             [ "$local_sha" = "$remote_sha" ] || { echo "Remote verification failed for $name" >&2; exit 1; }
@@ -412,18 +595,36 @@ jobs:
             while IFS=$'\t' read -r legacy_id legacy_name; do
               [ -n "$legacy_id" ] || continue
               echo "Removing legacy duplicate asset $legacy_name from $TAG."
-              gh api -X DELETE "repos/$REPOSITORY/releases/assets/$legacy_id" >/dev/null
+              delete_asset "$legacy_id" "$legacy_name" || exit 1
             done < "$WORK/legacy-assets.txt"
           fi
 
           # Publish (or update) the target release only after assets are verified.
           if [[ "$VERSION_NAME" == *-* ]]; then
-            gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-              -F draft=false -F prerelease=true >/dev/null
+            if ! api_call PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
+              -F draft=false -F prerelease=true; then
+              report_api_failure "Publishing release $TAG (id $RELEASE_ID)"
+              exit 1
+            fi
+            expected_prerelease=true
           else
-            gh api --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-              -F draft=false -F prerelease=false -F make_latest=true >/dev/null
+            if ! api_call PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
+              -F draft=false -F prerelease=false -F make_latest=true; then
+              report_api_failure "Publishing release $TAG (id $RELEASE_ID)"
+              exit 1
+            fi
+            expected_prerelease=false
           fi
+          python3 - "$API_BODY" "$TAG" "$expected_prerelease" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          if data.get("draft") is not False:
+              raise SystemExit("Release is still a draft after publish PATCH")
+          if data.get("tag_name") != sys.argv[2]:
+              raise SystemExit(f"Published tag mismatch: {data.get('tag_name')!r}")
+          if bool(data.get("prerelease")) != (sys.argv[3] == "true"):
+              raise SystemExit("Published prerelease flag mismatch")
+          PY
           echo "Release $TAG ready: uploaded $UPLOADED asset(s), replaced $REPLACED asset(s), skipped $SKIPPED matching asset(s); all remote assets verified."
 
       - name: Remove temporary signing material
