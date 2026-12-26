@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,12 +43,29 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bdallnet.vpn.R
-import com.bdallnet.vpn.ui.theme.BdColors
+
+// Welcome-screen palette (scoped to this screen so other screens are untouched).
+private val WelcomeBackground = Color(0xFFF8FAFC) // clean soft-white
+private val WelcomeTeal = Color(0xFF0D7373) // professional teal
+private val WelcomeTealBright = Color(0xFF119A98)
+private val WelcomeTealDeep = Color(0xFF07585B)
+private val WelcomeTealSoft = Color(0xFFE7F5F4)
+private val WelcomeNavy = Color(0xFF0B2545) // deep navy for important text
+private val WelcomeSlate = Color(0xFF64748B) // slate gray for Bangla instructions
+private val WelcomeSlateSoft = Color(0xFF94A3B8)
+private val WelcomeDivider = Color(0xFFE2E8F0)
+
+// Android's system sans-serif includes clean Noto Sans Bengali glyphs/fallback.
+private val WelcomeFont = FontFamily.SansSerif
 
 /**
  * One-time welcome screen shown before the app on first launch. It offers the
@@ -62,26 +80,26 @@ fun TelegramJoinScreen(onContinue: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(BdColors.Page)
+            .background(WelcomeBackground)
             .statusBarsPadding()
             .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(34.dp))
+        Spacer(Modifier.height(28.dp))
 
         // Trickbuzz RASEL channel logo inside a soft teal halo.
         Box(
             modifier = Modifier
-                .size(132.dp)
+                .size(134.dp)
                 .clip(CircleShape)
-                .background(BdColors.TealSoft.copy(alpha = 0.55f)),
+                .background(WelcomeTealSoft.copy(alpha = 0.55f)),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .size(116.dp)
+                    .size(118.dp)
                     .clip(CircleShape)
                     .background(Color.White),
                 contentAlignment = Alignment.Center
@@ -91,21 +109,22 @@ fun TelegramJoinScreen(onContinue: () -> Unit) {
                     contentDescription = "Trickbuzz RASEL",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(102.dp)
+                        .size(104.dp)
                         .clip(CircleShape)
                 )
             }
         }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(22.dp))
         Text(
             text = "BD All Net",
-            fontSize = 28.sp,
+            fontFamily = WelcomeFont,
+            fontSize = 30.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 0.3.sp,
-            color = BdColors.Teal
+            letterSpacing = 0.2.sp,
+            color = WelcomeNavy
         )
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
 
         // Short teal accent bar + dot from the approved reference.
         Row(
@@ -114,29 +133,29 @@ fun TelegramJoinScreen(onContinue: () -> Unit) {
         ) {
             Box(
                 modifier = Modifier
-                    .width(34.dp)
+                    .width(36.dp)
                     .height(4.dp)
                     .clip(RoundedCornerShape(50))
-                    .background(BdColors.TealBright)
+                    .background(WelcomeTealBright)
             )
             Spacer(Modifier.width(5.dp))
             Box(
                 modifier = Modifier
                     .size(5.dp)
                     .clip(CircleShape)
-                    .background(BdColors.TealBright)
+                    .background(WelcomeTealBright)
             )
         }
 
-        Spacer(Modifier.height(34.dp))
+        Spacer(Modifier.height(30.dp))
 
         Surface(
-            shape = RoundedCornerShape(50),
+            shape = RoundedCornerShape(38.dp),
             color = Color.Transparent,
-            shadowElevation = 5.dp,
+            shadowElevation = 6.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64.dp)
+                .heightIn(min = 74.dp)
                 .clickable {
                     channelOpened = true
                     runCatching {
@@ -149,125 +168,182 @@ fun TelegramJoinScreen(onContinue: () -> Unit) {
         ) {
             Row(
                 modifier = Modifier
-                    .fillMaxSize()
+                    .fillMaxWidth()
                     .background(
                         Brush.linearGradient(
-                            listOf(BdColors.Teal, BdColors.TealDeep)
+                            listOf(Color(0xFF0A8080), WelcomeTealDeep)
                         )
                     )
-                    .padding(horizontal = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFF149A9A)),
+                        .background(Color(0xFF17A2A0)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Outlined.Send,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(21.dp)
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .padding(start = 13.dp, end = 8.dp)
+                        .padding(horizontal = 12.dp)
                         .width(1.dp)
-                        .height(28.dp)
+                        .height(38.dp)
                         .background(Color.White.copy(alpha = 0.28f))
                 )
-                Text(
-                    text = "JOIN TELEGRAM CHANNEL",
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.weight(1f)
-                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "JOIN TELEGRAM CHANNEL",
+                        color = Color.White,
+                        fontFamily = WelcomeFont,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.4.sp,
+                        lineHeight = 19.sp
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = "প্রথমে আমাদের Telegram চ্যানেলে জয়েন করুন।",
+                        color = Color.White.copy(alpha = 0.93f),
+                        fontFamily = WelcomeFont,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        lineHeight = 17.sp
+                    )
+                }
                 Icon(
                     imageVector = Icons.Outlined.ChevronRight,
                     contentDescription = null,
                     tint = Color.White,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier
+                        .padding(start = 6.dp)
+                        .size(26.dp)
                 )
             }
         }
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(16.dp))
 
         val continueEnabled = channelOpened
         Surface(
-            shape = RoundedCornerShape(50),
+            shape = RoundedCornerShape(38.dp),
             color = Color.White,
             border = BorderStroke(
                 1.5.dp,
-                if (continueEnabled) BdColors.Teal else BdColors.Stroke
+                if (continueEnabled) WelcomeTeal else WelcomeDivider
             ),
+            shadowElevation = 3.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(60.dp)
+                .heightIn(min = 74.dp)
                 .clickable(enabled = continueEnabled, onClick = onContinue)
         ) {
             Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 14.dp),
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
                         .background(
-                            if (continueEnabled) BdColors.TealSoft else BdColors.SoftPanel
+                            if (continueEnabled) WelcomeTealSoft else Color(0xFFF1F5F9)
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.ChevronRight,
                         contentDescription = null,
-                        tint = if (continueEnabled) BdColors.Teal else BdColors.Muted,
-                        modifier = Modifier.size(22.dp)
+                        tint = if (continueEnabled) WelcomeTeal else WelcomeSlateSoft,
+                        modifier = Modifier.size(24.dp)
                     )
                 }
-                Text(
-                    text = "CONTINUE TO APP",
-                    color = if (continueEnabled) BdColors.Teal else BdColors.Muted,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.weight(1f)
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp)
+                        .width(1.dp)
+                        .height(38.dp)
+                        .background(WelcomeDivider)
                 )
-                // Balance the leading icon so the label stays optically centered.
-                Spacer(Modifier.size(38.dp))
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = "CONTINUE TO APP",
+                        color = if (continueEnabled) WelcomeTeal else WelcomeSlateSoft,
+                        fontFamily = WelcomeFont,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.4.sp,
+                        lineHeight = 19.sp
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = "চ্যানেলে জয়েন করার পর এখানে চাপ দিন।",
+                        color = if (continueEnabled) WelcomeSlate else WelcomeSlateSoft,
+                        fontFamily = WelcomeFont,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Normal,
+                        lineHeight = 17.sp
+                    )
+                }
             }
         }
 
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(26.dp))
 
         Row(
-            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.Center
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Outlined.Send,
                 contentDescription = null,
-                tint = BdColors.TealBright,
-                modifier = Modifier.size(15.dp)
+                tint = WelcomeTealBright,
+                modifier = Modifier
+                    .padding(top = 3.dp)
+                    .size(16.dp)
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                text = "After joining, tap Continue to open BD All Net.",
-                fontSize = 12.5.sp,
-                color = BdColors.InkSoft,
-                textAlign = TextAlign.Center
+                text = buildWelcomeInstruction(),
+                fontFamily = WelcomeFont,
+                fontSize = 13.5.sp,
+                color = WelcomeSlate,
+                lineHeight = 21.sp,
+                modifier = Modifier.weight(1f)
             )
         }
         Spacer(Modifier.height(18.dp))
     }
+}
+
+private fun buildWelcomeInstruction(): AnnotatedString = buildAnnotatedString {
+    append("চ্যানেলে জয়েন করার পর ")
+    withStyle(SpanStyle(color = WelcomeTeal, fontWeight = FontWeight.SemiBold)) {
+        append("Continue to App")
+    }
+    append(" বাটনে চাপ দিলে ")
+    withStyle(SpanStyle(color = WelcomeNavy, fontWeight = FontWeight.SemiBold)) {
+        append("BD All Net")
+    }
+    append(" অ্যাপটি খুলবে।")
 }

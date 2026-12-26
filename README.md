@@ -94,16 +94,39 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.58-release.apk`, 68,964,271 bytes,
-SHA-256 `fb52b0b77fbe133e1c0b3b1f76814610ebcfe80012bd4087d26cdeee3d67321c`
-(versionCode 59 / versionName 1.0.58); prior artifacts including
-`bd-all-net-v1.0.57-release.apk`, `bd-all-net-v1.0.56-release.apk`,
-`bd-all-net-v1.0.55-release.apk`, `bd-all-net-v1.0.53-release.apk` and older
-are kept.
+`bd-all-net-v1.0.59-release.apk`, 68,968,991 bytes,
+SHA-256 `799358ea122f82879710564691e8e0e2fcc1f1d7eacc9a2eed185dd205d455eb`
+(versionCode 60 / versionName 1.0.59); prior artifacts including
+`bd-all-net-v1.0.58-release.apk`, `bd-all-net-v1.0.57-release.apk`,
+`bd-all-net-v1.0.56-release.apk`, `bd-all-net-v1.0.55-release.apk`,
+`bd-all-net-v1.0.53-release.apk` and older are kept.
 
 Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is arm64-v8a only (matching the shipped cores).
+
+v1.0.59 welcome screen refresh (approved demo):
+- Only the welcome screen (`TelegramJoinScreen.kt`) changed in app code;
+  every other screen, feature, VPN core, profile, import/export and settings
+  path is unchanged.
+- Kept the Trickbuzz RASEL logo/branding and Telegram link
+  (`https://t.me/TrickbuzzRaselBD/254`), the join-then-enable Continue flow
+  (`channelOpened` gate), remember-saveable state and `onContinue` callback.
+- Clean soft-white background (`#F8FAFC`), professional teal primary text and
+  buttons, deep navy for important text, and slate/soft gray for Bangla
+  instructions; system sans-serif provides clean Noto Sans Bengali fallback.
+- JOIN TELEGRAM CHANNEL now shows
+  “প্রথমে আমাদের Telegram চ্যানেলে জয়েন করুন।”; CONTINUE TO APP shows
+  “চ্যানেলে জয়েন করার পর এখানে চাপ দিন।”; bottom instruction reads
+  “চ্যানেলে জয়েন করার পর Continue to App বাটনে চাপ দিলে BD All Net অ্যাপটি খুলবে।”
+- Rounded pill buttons with `heightIn(min = 74.dp)`, wrapped/scrollable
+  content and responsive widths for small and large screens; disabled
+  Continue state is clearly muted until the channel link is opened.
+- Build PASS, lintRelease 0 errors, `apksigner` v2 PASS (same signer
+  `acfc3a7c…62d7d`), `aapt2` minSdk 28 / targetSdk 35 / versionCode 60 /
+  versionName 1.0.59 PASS. On-device visual validation on Android 9–17 is
+  NOT TESTED / BLOCKED from Termux (no adb/device transport). Backup before
+  edit: `bd-all-net-backups/v1059-welcome-screen-20261226T201222Z/`.
 
 v1.0.58 Android 9–17 compatibility:
 - Raised minSdk from 24 to 28 (Android 9) and targetSdk from 34 to 35 while
