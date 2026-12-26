@@ -226,7 +226,9 @@ jobs:
           # previously created) without recreating the tag or touching any
           # other release. Only mark it published/latest after all assets have
           # been uploaded and verified.
-          if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
+          if gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release.json" 2>/dev/null; then
             echo "Release $TAG already exists; reusing it without recreating the release or tag."
           else
             echo "Release $TAG does not exist; creating it as a draft first."
@@ -235,15 +237,12 @@ jobs:
               --draft \
               --title "BD All Net $VERSION_NAME" \
               --notes "Signed release APK for BD All Net $VERSION_NAME (versionCode $VERSION_CODE). SHA-256 checksums and latest.json are attached."
+            gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release.json"
           fi
 
-          WORK=$(mktemp -d)
-          trap 'rm -rf "$WORK"' EXIT
           shopt -s nullglob
           assets=(release-assets/*)
           [ "${#assets[@]}" -gt 0 ] || { echo "No release assets generated" >&2; exit 1; }
-
-          gh release view "$TAG" --repo "$REPOSITORY" --json assets > "$WORK/assets.json"
 
           UPLOADED=0
           SKIPPED=0
@@ -255,7 +254,7 @@ jobs:
 
             # List all remote assets with this exact name (including any
             # pre-existing duplicate names) so we can compare or replace safely.
-            existing=$(python3 - "$WORK/assets.json" "$name" <<'PY'
+            existing=$(python3 - "$WORK/release.json" "$name" <<'PY'
           import json, sys
           data = json.load(open(sys.argv[1], encoding="utf-8"))
           for item in data.get("assets", []):
@@ -310,11 +309,11 @@ jobs:
               fi
               echo "Upload attempt $attempt failed for $name; retrying..." >&2
               # Remove any half-registered asset before retrying.
-              gh release view "$TAG" --repo "$REPOSITORY" --json assets > "$WORK/assets.json" || true
+              gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release.json" || true
               while IFS=$'\t' read -r retry_id _rest; do
                 [ -n "$retry_id" ] || continue
                 gh api -X DELETE "repos/$REPOSITORY/releases/assets/$retry_id" >/dev/null || true
-              done < <(python3 - "$WORK/assets.json" "$name" <<'PY'
+              done < <(python3 - "$WORK/release.json" "$name" <<'PY'
           import json, sys
           try:
               data = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -331,15 +330,15 @@ jobs:
             UPLOADED=$((UPLOADED + 1))
 
             # Refresh the asset snapshot after each upload.
-            gh release view "$TAG" --repo "$REPOSITORY" --json assets > "$WORK/assets.json"
+            gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release.json"
           done
 
           # Verify every generated asset exists exactly once and re-download it
           # to confirm the remote bytes match the newly built assets.
-          gh release view "$TAG" --repo "$REPOSITORY" --json assets > "$WORK/assets-final.json"
+          gh api "repos/$REPOSITORY/releases/tags/$TAG" > "$WORK/release-final.json"
           for asset in "${assets[@]}"; do
             name=$(basename "$asset")
-            asset_id=$(python3 - "$WORK/assets-final.json" "$name" <<'PY'
+            asset_id=$(python3 - "$WORK/release-final.json" "$name" <<'PY'
           import json, sys
           data = json.load(open(sys.argv[1], encoding="utf-8"))
           matches = [item for item in data.get("assets", []) if item.get("name") == sys.argv[2]]
@@ -359,6 +358,23 @@ jobs:
               exit 1
             }
           done
+
+          # Remove legacy v-prefixed duplicates of this version's APK/checksum
+          # from the target release when present (older releases are untouched).
+          python3 - "$WORK/release-final.json" "bd-all-net-v${VERSION_NAME}-release.apk" "bd-all-net-v${VERSION_NAME}-release.apk.sha256" <<'PY' > "$WORK/legacy-assets.txt"
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          for item in data.get("assets", []):
+              if item.get("name") in sys.argv[2:]:
+                  print(f"{item.get('id', '')}\t{item.get('name', '')}")
+          PY
+          if [ -s "$WORK/legacy-assets.txt" ]; then
+            while IFS=$'\t' read -r legacy_id legacy_name; do
+              [ -n "$legacy_id" ] || continue
+              echo "Removing legacy duplicate asset $legacy_name from $TAG."
+              gh api -X DELETE "repos/$REPOSITORY/releases/assets/$legacy_id" >/dev/null
+            done < "$WORK/legacy-assets.txt"
+          fi
 
           # Publish (or update) the target release only after assets are verified.
           if [[ "$VERSION_NAME" == *-* ]]; then
