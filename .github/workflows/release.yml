@@ -229,15 +229,34 @@ jobs:
           WORK=$(mktemp -d)
           trap 'rm -rf "$WORK"' EXIT
           find_release_id() {
-            gh api "repos/$REPOSITORY/releases?per_page=100" > "$WORK/releases.json"
-            python3 - "$WORK/releases.json" "$TAG" <<'PY'
+            local attempt result
+            for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+              gh api "repos/$REPOSITORY/releases?per_page=100" > "$WORK/releases.json"
+              result=$(python3 - "$WORK/releases.json" "$TAG" "$VERSION_NAME" <<'PY'
           import json, sys
           data = json.load(open(sys.argv[1], encoding="utf-8"))
-          matches = [item for item in data if item.get("tag_name") == sys.argv[2]]
-          matches.sort(key=lambda item: (item.get("draft", False), item.get("id", 0)))
+          tag, version = sys.argv[2], sys.argv[3]
+          matches = [item for item in data if item.get("tag_name") == tag]
+          if not matches:
+              # Newly created drafts can briefly expose an "untagged-..." tag
+              # name; identify them by their title and draft state instead.
+              title = f"BD All Net {version}"
+              matches = [
+                  item for item in data
+                  if item.get("draft") and item.get("name") == title
+              ]
+              matches.sort(key=lambda item: item.get("id", 0), reverse=True)
           if matches:
               print(matches[0].get("id", ""))
           PY
+          )
+              if [ -n "$result" ]; then
+                printf '%s\n' "$result"
+                return 0
+              fi
+              sleep 2
+            done
+            return 0
           }
           RELEASE_ID=$(find_release_id)
           if [ -n "$RELEASE_ID" ]; then
