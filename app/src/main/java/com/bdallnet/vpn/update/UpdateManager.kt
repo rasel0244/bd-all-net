@@ -20,6 +20,8 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Real update pipeline: HTTPS manifest -> version check -> APK download ->
@@ -50,30 +52,69 @@ object UpdateManager {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
     }
 
+    /** True when [latestVersionCode] is strictly newer than the installed code. */
+    fun isNewerVersion(installedVersionCode: Int, latestVersionCode: Int): Boolean =
+        latestVersionCode > installedVersionCode
+
     /**
      * Fetch the manifest of the latest successfully published GitHub Release.
      * The manifest URL is `releases/latest/download/latest.json`, which GitHub
      * only serves from a published, non-draft, non-prerelease release whose
      * assets finished uploading. Draft, failed or unpublished releases are
-     * therefore never returned here. The callback runs on the main thread.
+     * therefore never returned here. Runs on Dispatchers.IO and returns to the
+     * caller's dispatcher (Compose LaunchedEffect = main thread).
      */
-    fun fetchLatestPublishedUpdate(onResult: (Result<UpdateInfo>) -> Unit) {
-        Thread({
-            val result = runCatching {
-                val manifestUrl = BuildConfig.UPDATE_MANIFEST_URL.trim()
-                if (manifestUrl.isBlank()) {
-                    throw IOException("No update channel is configured in this build.")
-                }
-                fetchManifest(manifestUrl)
+    suspend fun fetchLatestPublishedUpdate(): Result<UpdateInfo> = withContext(Dispatchers.IO) {
+        val result = runCatching {
+            val manifestUrl = BuildConfig.UPDATE_MANIFEST_URL.trim()
+            if (manifestUrl.isBlank()) {
+                throw IOException("No update channel is configured in this build.")
             }
-            if (result.isFailure) {
-                val message = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
-                    ?: result.exceptionOrNull()?.javaClass?.simpleName
-                    ?: "Update check failed"
-                LogStore.warn("Published update check failed: $message")
-            }
-            onMain { onResult(result) }
-        }, "bd-update-announce").apply { isDaemon = true }.start()
+            fetchManifest(manifestUrl)
+        }
+        if (result.isFailure) {
+            val message = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                ?: result.exceptionOrNull()?.javaClass?.simpleName
+                ?: "Update check failed"
+            LogStore.warn("Published update check failed: $message")
+        }
+        result
+    }
+
+    /** Serialize an announcement so it survives activity recreation/rotation. */
+    fun encodeUpdateInfo(info: UpdateInfo): String = JSONObject().apply {
+        put("versionName", info.versionName)
+        put("versionCode", info.versionCode)
+        put("apkUrl", info.apkUrl)
+        put("sha256", info.sha256)
+        put("size", info.size)
+        put("releaseNotes", info.releaseNotes)
+        put("publishedAt", info.publishedAt)
+        put("minSdk", info.minSdk)
+    }.toString()
+
+    /** Restore a saved announcement; returns null when absent or invalid. */
+    fun decodeUpdateInfo(raw: String): UpdateInfo? {
+        if (raw.isBlank()) return null
+        return runCatching {
+            val json = JSONObject(raw)
+            UpdateInfo(
+                versionName = json.optString("versionName").trim(),
+                versionCode = json.optInt("versionCode", 0),
+                apkUrl = json.optString("apkUrl").trim(),
+                sha256 = json.optString("sha256").trim().lowercase(),
+                size = json.optLong("size", 0L),
+                releaseNotes = json.optString("releaseNotes"),
+                publishedAt = json.optString("publishedAt"),
+                minSdk = json.optInt("minSdk", 0)
+            )
+        }.getOrNull()?.takeIf { info ->
+            info.versionName.isNotBlank() &&
+                info.versionCode > 0 &&
+                info.apkUrl.startsWith("https://", ignoreCase = true) &&
+                sha256Regex.matches(info.sha256) &&
+                info.size in 1..MAX_APK_BYTES
+        }
     }
 
     /** True once the update announcement for [versionCode] was shown. */
@@ -101,37 +142,31 @@ object UpdateManager {
     }
 
     /**
-     * Resolve the newest published release manifest again and open its APK
-     * download URL in the browser/download handler. If the manifest refresh
-     * fails, [fallbackUrl] (already validated from the same manifest) is used.
+     * Resolve the newest published release manifest again and return its APK
+     * download URL. If the manifest refresh fails, [fallbackUrl] (already
+     * validated from the same manifest) is used. Network work runs on IO.
      */
-    fun openLatestPublishedApk(
-        context: Context,
-        fallbackUrl: String,
-        onResult: (Boolean) -> Unit
-    ) {
-        val appContext = context.applicationContext
-        Thread({
+    suspend fun resolveLatestPublishedApkUrl(fallbackUrl: String): String =
+        withContext(Dispatchers.IO) {
             val manifestUrl = BuildConfig.UPDATE_MANIFEST_URL.trim()
             val latestUrl = if (manifestUrl.isNotBlank()) {
                 runCatching { fetchManifest(manifestUrl).apkUrl }.getOrNull()
             } else {
                 null
             }
-            val target = latestUrl?.takeIf { it.startsWith("https://", ignoreCase = true) }
-                ?: fallbackUrl
-            val opened = runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                appContext.startActivity(intent)
-                true
-            }.getOrElse { t ->
-                LogStore.warn("Could not open update download link: ${t.message}")
-                false
-            }
-            onMain { onResult(opened) }
-        }, "bd-update-open").apply { isDaemon = true }.start()
+            latestUrl?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: fallbackUrl
+        }
+
+    /** Open an already validated HTTPS download URL in the browser/download handler. */
+    fun openApkDownloadUrl(context: Context, url: String): Boolean = runCatching {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.applicationContext.startActivity(intent)
+        true
+    }.getOrElse { t ->
+        LogStore.warn("Could not open update download link: ${t.message}")
+        false
     }
 
     /**
@@ -246,69 +281,85 @@ object UpdateManager {
     }
 
     private fun fetchManifest(urlText: String): UpdateInfo {
-        val url = URL(urlText)
-        if (!url.protocol.equals("https", ignoreCase = true)) {
-            throw IOException("Update manifest must use HTTPS")
-        }
-        val connection = (url.openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 10_000
-            instanceFollowRedirects = true
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "BD-All-Net/${BuildConfig.VERSION_NAME}")
-        }
-        try {
+        var currentUrl = URL(urlText)
+        var redirects = 0
+        while (true) {
+            if (!currentUrl.protocol.equals("https", ignoreCase = true)) {
+                throw IOException("Update manifest must use HTTPS")
+            }
+            val connection = (currentUrl.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                instanceFollowRedirects = false
+                useCaches = false
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Cache-Control", "no-cache")
+                setRequestProperty("User-Agent", "BD-All-Net/${BuildConfig.VERSION_NAME}")
+            }
             val code = connection.responseCode
-            if (code !in 200..299) throw IOException("Update server returned HTTP $code")
-            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                val out = StringBuilder()
-                val buffer = CharArray(4096)
-                while (true) {
-                    val n = reader.read(buffer)
-                    if (n < 0) break
-                    out.append(buffer, 0, n)
-                    if (out.length > MAX_MANIFEST_BYTES) {
-                        throw IOException("Update manifest is too large")
-                    }
+            if (code in 300..399) {
+                val location = connection.getHeaderField("Location")
+                connection.disconnect()
+                if (location.isNullOrBlank()) {
+                    throw IOException("Update redirect is missing Location")
                 }
-                out.toString()
+                redirects += 1
+                if (redirects > 5) throw IOException("Too many update redirects")
+                currentUrl = URL(currentUrl, location)
+                continue
             }
-            val json = JSONObject(body)
-            val versionName = json.optString("versionName").trim()
-            val versionCode = json.optInt("versionCode", 0)
-            val apkUrl = json.optString("apkUrl").trim()
-            val sha256 = json.optString("sha256").trim().lowercase()
-            val size = json.optLong("size", 0L)
-            val minSdk = json.optInt("minSdk", 0)
-            if (versionName.isBlank()) throw IOException("Update manifest is missing versionName")
-            if (versionCode <= 0) throw IOException("Update manifest has an invalid versionCode")
-            if (!apkUrl.startsWith("https://", ignoreCase = true)) {
-                throw IOException("Update manifest apkUrl must use HTTPS")
+            try {
+                if (code !in 200..299) throw IOException("Update server returned HTTP $code")
+                val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    val out = StringBuilder()
+                    val buffer = CharArray(4096)
+                    while (true) {
+                        val n = reader.read(buffer)
+                        if (n < 0) break
+                        out.append(buffer, 0, n)
+                        if (out.length > MAX_MANIFEST_BYTES) {
+                            throw IOException("Update manifest is too large")
+                        }
+                    }
+                    out.toString()
+                }
+                val json = JSONObject(body)
+                val versionName = json.optString("versionName").trim()
+                val versionCode = json.optInt("versionCode", 0)
+                val apkUrl = json.optString("apkUrl").trim()
+                val sha256 = json.optString("sha256").trim().lowercase()
+                val size = json.optLong("size", 0L)
+                val minSdk = json.optInt("minSdk", 0)
+                if (versionName.isBlank()) throw IOException("Update manifest is missing versionName")
+                if (versionCode <= 0) throw IOException("Update manifest has an invalid versionCode")
+                if (!apkUrl.startsWith("https://", ignoreCase = true)) {
+                    throw IOException("Update manifest apkUrl must use HTTPS")
+                }
+                if (!URL(apkUrl).protocol.equals("https", ignoreCase = true)) {
+                    throw IOException("Update manifest apkUrl must use HTTPS")
+                }
+                if (!sha256Regex.matches(sha256)) {
+                    throw IOException("Update manifest has an invalid sha256")
+                }
+                if (size !in 1..MAX_APK_BYTES) {
+                    throw IOException("Update manifest has an invalid APK size")
+                }
+                if (minSdk > Build.VERSION.SDK_INT) {
+                    throw IOException("This update requires Android API $minSdk or newer")
+                }
+                return UpdateInfo(
+                    versionName = versionName,
+                    versionCode = versionCode,
+                    apkUrl = apkUrl,
+                    sha256 = sha256,
+                    size = size,
+                    releaseNotes = json.optString("releaseNotes"),
+                    publishedAt = json.optString("publishedAt"),
+                    minSdk = minSdk
+                )
+            } finally {
+                connection.disconnect()
             }
-            if (!URL(apkUrl).protocol.equals("https", ignoreCase = true)) {
-                throw IOException("Update manifest apkUrl must use HTTPS")
-            }
-            if (!sha256Regex.matches(sha256)) {
-                throw IOException("Update manifest has an invalid sha256")
-            }
-            if (size !in 1..MAX_APK_BYTES) {
-                throw IOException("Update manifest has an invalid APK size")
-            }
-            if (minSdk > Build.VERSION.SDK_INT) {
-                throw IOException("This update requires Android API $minSdk or newer")
-            }
-            return UpdateInfo(
-                versionName = versionName,
-                versionCode = versionCode,
-                apkUrl = apkUrl,
-                sha256 = sha256,
-                size = size,
-                releaseNotes = json.optString("releaseNotes"),
-                publishedAt = json.optString("publishedAt"),
-                minSdk = minSdk
-            )
-        } finally {
-            connection.disconnect()
         }
     }
 

@@ -54,6 +54,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.bdallnet.vpn.BuildConfig
 import com.bdallnet.vpn.data.BackupException
 import com.bdallnet.vpn.data.BackupManager
@@ -85,7 +88,10 @@ fun AppRoot(
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
-    var updateAnnouncement by remember { mutableStateOf<UpdateManager.UpdateInfo?>(null) }
+    var updateAnnouncementJson by rememberSaveable { mutableStateOf("") }
+    val updateAnnouncement = remember(updateAnnouncementJson) {
+        UpdateManager.decodeUpdateInfo(updateAnnouncementJson)
+    }
     val profiles by ProfileRepository.profiles.collectAsState()
     val activeId by ProfileRepository.activeId.collectAsState()
     val phase by VpnStatus.phase.collectAsState()
@@ -115,16 +121,21 @@ fun AppRoot(
     val scope = rememberCoroutineScope()
     // Announce a newly published GitHub Release APK once per version code.
     // The manifest is served from releases/latest, so drafts/failed/unpublished
-    // releases are never announced.
-    LaunchedEffect(Unit) {
-        UpdateManager.fetchLatestPublishedUpdate { result ->
-            val info = result.getOrNull()
-            if (info != null &&
-                info.versionCode > BuildConfig.VERSION_CODE &&
-                !UpdateManager.isUpdateVersionHandled(context, info.versionCode)
-            ) {
-                UpdateManager.markUpdateVersionHandled(context, info.versionCode)
-                updateAnnouncement = info
+    // releases are never announced. Runs while the Activity is STARTED (app
+    // startup, after onboarding, and on return from background) on a lifecycle
+    // coroutine; network work is on Dispatchers.IO and state is set on main.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, context) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (updateAnnouncementJson.isBlank()) {
+                val result = UpdateManager.fetchLatestPublishedUpdate()
+                val info = result.getOrNull()
+                if (info != null &&
+                    UpdateManager.isNewerVersion(BuildConfig.VERSION_CODE, info.versionCode) &&
+                    !UpdateManager.isUpdateVersionHandled(context, info.versionCode)
+                ) {
+                    updateAnnouncementJson = UpdateManager.encodeUpdateInfo(info)
+                }
             }
         }
     }
@@ -411,7 +422,10 @@ fun AppRoot(
     if (announcement != null) {
         UpdateAvailablePopup(
             info = announcement,
-            onDismiss = { updateAnnouncement = null }
+            onDismiss = { updateAnnouncementJson = "" },
+            onDisplayed = {
+                UpdateManager.markUpdateVersionHandled(context, announcement.versionCode)
+            }
         )
     }
 

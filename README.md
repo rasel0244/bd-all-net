@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.68-release.apk`, 89,740,947 bytes,
-SHA-256 `d234346a99d8fab8274511ed6154969db88046f9cfbf887b34e6f59be027721b`
-(versionCode 69 / versionName 1.0.68); prior artifacts including
-`bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-v1.0.69-release.apk`, 89,747,859 bytes,
+SHA-256 `5bb7c196236bcd5062e4e1a2646447d482027769f813f1a50b01e56485bfbe6e`
+(versionCode 70 / versionName 1.0.69); prior artifacts including
+`bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
@@ -113,6 +113,22 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.69 update announcement popup reliability fix:
+- Fixed the v1.0.68 announcement popup not appearing. Detection now runs in
+  a lifecycle-aware coroutine (STARTED) after onboarding/app startup, network
+  work is on Dispatchers.IO, and UI state updates on the main thread. The
+  latest manifest fetch handles GitHub’s 302 redirects to
+  `release-assets.githubusercontent.com` explicitly with `no-cache`
+  (bounded to 5 redirects, HTTPS only, same field validation).
+- The handled versionCode is now persisted only after `UpdateAvailablePopup`
+  actually composes/displays (and on dismissal), never during detection
+  before display, so a failed fetch/UI path can no longer suppress the popup.
+  A still-pending announcement survives activity recreation (`rememberSaveable`).
+- Popup design, title, Join Channel and Update App behavior are unchanged;
+  Update App still refreshes the published manifest on IO before opening the
+  latest APK download URL. Existing Settings update flow, VPN code, cores,
+  profiles, credentials and user data are untouched.
 
 v1.0.68 professional GitHub Release update announcement popup:
 - On app start (after the Telegram join onboarding), the app checks the

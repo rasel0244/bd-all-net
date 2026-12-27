@@ -27,9 +27,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +48,7 @@ import androidx.compose.ui.window.Dialog
 import com.bdallnet.vpn.BuildConfig
 import com.bdallnet.vpn.ui.theme.BdColors
 import com.bdallnet.vpn.update.UpdateManager
+import kotlinx.coroutines.launch
 
 /**
  * One-time announcement for a newly published APK on GitHub Releases.
@@ -55,11 +58,16 @@ import com.bdallnet.vpn.update.UpdateManager
 @Composable
 fun UpdateAvailablePopup(
     info: UpdateManager.UpdateInfo,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onDisplayed: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var opening by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // Mark the version handled only after the popup has actually composed/been
+    // displayed, never during detection before it is shown.
+    LaunchedEffect(info.versionCode) { onDisplayed() }
     val notes = remember(info.releaseNotes) {
         info.releaseNotes.trim().ifBlank {
             "Bug fixes, stability improvements and performance updates."
@@ -70,7 +78,9 @@ fun UpdateAvailablePopup(
         if (opening) return
         opening = true
         error = null
-        UpdateManager.openLatestPublishedApk(context, info.apkUrl) { opened ->
+        scope.launch {
+            val url = UpdateManager.resolveLatestPublishedApkUrl(info.apkUrl)
+            val opened = UpdateManager.openApkDownloadUrl(context, url)
             opening = false
             if (opened) {
                 onDismiss()
