@@ -36,7 +36,7 @@ android {
     namespace = "com.bdallnet.vpn"
     compileSdk = 35
 
-    // The shipped cores (Xray, dnstt) are arm64-v8a binaries.
+    // The shipped cores (Xray, dnstt) are 32-bit and 64-bit ARM binaries.
     defaultConfig {
         applicationId = "com.bdallnet.vpn"
         minSdk = 28
@@ -46,7 +46,7 @@ android {
         buildConfigField("String", "CORE_VERSION", "\"Xray 26.12.22 / dnstt / HC\"")
         buildConfigField("String", "UPDATE_MANIFEST_URL", "\"${updateManifestUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
     }
 

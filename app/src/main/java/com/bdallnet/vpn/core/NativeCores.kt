@@ -9,8 +9,8 @@ import java.util.Collections
 
 /**
  * The VPN cores (Xray-core and the dnstt client) ship inside the APK as
- * arm64-v8a native libraries so Android extracts them into nativeLibraryDir,
- * where they are allowed to be executed.
+ * armeabi-v7a and arm64-v8a native libraries so Android extracts the matching
+ * ABI into nativeLibraryDir, where they are allowed to be executed.
  */
 object NativeCores {
 
@@ -19,7 +19,7 @@ object NativeCores {
     fun dnsttPath(context: Context): String? = resolve(context, "libdnstt.so")
 
     /**
-     * Separate ARM64 HTTP Custom SlowDNS HC client. It implements the
+     * Separate HTTP Custom SlowDNS HC client. It implements the
      * proprietary HC release authentication and HC record-type encodings
      * without redistributing or replacing the standard dnstt binary.
      */

@@ -35,8 +35,8 @@ class DnsttRunner(private val context: Context) {
         val hc = profile.hcMode
         val binary = (if (hc) NativeCores.hcSlowDnsPath(context) else NativeCores.dnsttPath(context))
             ?: throw IllegalStateException(
-                if (hc) "HTTP Custom HC client (libhcslowdns.so) is missing from this build (arm64-v8a)"
-                else "dnstt client is missing from this build (arm64-v8a)"
+                if (hc) "HTTP Custom HC client (libhcslowdns.so) is missing from this build"
+                else "dnstt client is missing from this build"
             )
         if (stopped) throw IllegalStateException("SlowDNS tunnel start was cancelled")
 

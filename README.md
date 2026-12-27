@@ -62,10 +62,14 @@ app/src/main/java/com/bdallnet/vpn/
   core/XrayRunner.kt         generates Xray config, supervises the process
   core/DnsttRunner.kt        supervises dnstt-client
   util/Util.kt               formatting + Hardware ID
-app/src/main/jniLibs/arm64-v8a/
+app/src/main/jniLibs/arm64-v8a/   (64-bit ARM)
   libxray.so                 Xray-core 26.12.22 (official android arm64 build)
-  libdnstt.so                standard dnstt-client with -type support (arm64-v8a)
-  libhcslowdns.so            separate HTTP Custom SlowDNS HC client (-hc, -type, -mtu; arm64-v8a)
+  libdnstt.so                standard dnstt-client with -type support
+  libhcslowdns.so            separate HTTP Custom SlowDNS HC client (-hc, -type, -mtu)
+app/src/main/jniLibs/armeabi-v7a/ (32-bit ARM)
+  libxray.so                 Xray-core 26.12.22 (official linux arm32-v7a static build)
+  libdnstt.so                dnstt-client built from source for linux/arm GOARM=7 (static)
+  libhcslowdns.so            HC-capable dnstt-client built from source for linux/arm GOARM=7 (static)
 ```
 
 The cores are stored under `lib*.so` names with `extractNativeLibs=true` and
@@ -94,18 +98,47 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.62-release.apk`, 68,979,579 bytes,
-SHA-256 `2bfe5337913a561d87c1a6a23715c74f0fd204a8ab3abf2232673fc3b53a3d16`
-(versionCode 63 / versionName 1.0.62); prior artifacts including
-`bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
-`bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
-`bd-all-net-v1.0.57-release.apk`, `bd-all-net-v1.0.56-release.apk`,
-`bd-all-net-v1.0.55-release.apk`, `bd-all-net-v1.0.53-release.apk` and older
-are kept.
+`bd-all-net-v1.0.63-release.apk`, 89,671,307 bytes,
+SHA-256 `714702ef40060ddd6a9393af504493ccda032484dff44a77ce223f96700d61cc`
+(versionCode 64 / versionName 1.0.63); prior artifacts including
+`bd-all-net-v1.0.62-release.apk`, `bd-all-net-v1.0.61-release.apk`,
+`bd-all-net-v1.0.60-release.apk`, `bd-all-net-v1.0.59-release.apk`,
+`bd-all-net-v1.0.58-release.apk`, `bd-all-net-v1.0.57-release.apk`,
+`bd-all-net-v1.0.56-release.apk`, `bd-all-net-v1.0.55-release.apk`,
+`bd-all-net-v1.0.53-release.apk` and older are kept.
 
 Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
-APK is arm64-v8a only (matching the shipped cores).
+APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
+(64-bit ARM) native libraries.
+
+v1.0.63 universal 32-bit + 64-bit ARM compatibility:
+- `app/build.gradle.kts` `abiFilters` now packages both `armeabi-v7a` and
+  `arm64-v8a`; existing `arm64-v8a` native cores are byte-identical (SHA-256
+  unchanged). Added `app/src/main/jniLibs/armeabi-v7a/` with 32-bit ARM
+  `libxray.so` (Xray 26.12.22 linux arm32-v7a static build, SHA-256
+  `097d2bec…da2e6a`), `libdnstt.so` and `libhcslowdns.so` (built from the HC
+  dnstt source for linux/arm GOARM=7 static, 8,781,984 bytes, SHA-256
+  `cf3f587b…ec558e`). All arm32 ELF32 ARM, static with no NEEDED libs and
+  0x10000 segment alignment; arm64/arm32 ELF max page alignment is >=0x4000
+  (16 KB compatible).
+- Removed the misleading hardcoded `(arm64-v8a)` suffix from missing-core
+  error messages and updated ABI comments in `NativeCores.kt`,
+  `XrayRunner.kt`, `DnsttRunner.kt`. `NativeCores` still resolves from
+  `applicationInfo.nativeLibraryDir`, so Android extracts and launches the
+  matching ABI on 32-bit and 64-bit devices.
+- APK verified universal: `aapt2 dump badging` reports
+  `native-code: 'arm64-v8a' 'armeabi-v7a'`, minSdk 28, targetSdk 35,
+  versionCode 64 / versionName 1.0.63, package `com.bdallnet.vpn`; v2
+  signature PASS with the same signer certificate (`acfc3a7c…62d7d`); both
+  ABI sets contain `libxray.so`, `libdnstt.so`, `libhcslowdns.so` and
+  `libandroidx.graphics.path.so`. Extracted arm32 Xray prints its version and
+  arm32 dnstt accepts `-hc`/`-type`/`-mtu`; 32-bit binaries were executed
+  successfully under this Android ARMv8 kernel's 32-bit compatibility mode.
+- VPN protocols, connection logic, app data, package name, signing identity,
+  minSdk 28 and all UI unchanged. Device installation on real Android 9–17
+  (32-bit and 64-bit) NOT TESTED / BLOCKED from Termux (no adb/device).
+- Backup before edit: `bd-all-net-backups/v1063-universal-abis-20261227T031512Z/`.
 
 v1.0.62 connection popup gradient styling:
 - Updated only `ConnectedSuccessPopup` in `AppRoot.kt`: rounded pill now uses

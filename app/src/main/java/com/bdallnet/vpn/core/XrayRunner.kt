@@ -27,7 +27,7 @@ class XrayRunner(private val context: Context) {
         multiplex: Boolean = true
     ): Int {
         val binary = NativeCores.xrayPath(context)
-            ?: throw IllegalStateException("Xray core is missing from this build (arm64-v8a)")
+            ?: throw IllegalStateException("Xray core is missing from this build")
         if (stopped) throw IllegalStateException("Xray core start was cancelled")
 
         val port = findFreePort()
