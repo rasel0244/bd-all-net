@@ -61,6 +61,7 @@ import com.bdallnet.vpn.BuildConfig
 import com.bdallnet.vpn.data.BackupException
 import com.bdallnet.vpn.data.BackupManager
 import com.bdallnet.vpn.data.BackupSecurityMode
+import com.bdallnet.vpn.data.ExportPreferencesStore
 import com.bdallnet.vpn.data.LinkImporter
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.data.ProfileRepository
@@ -262,6 +263,8 @@ fun AppRoot(
             exporting = false
             importNotice = result.fold(
                 onSuccess = { outcome ->
+                    ExportPreferencesStore.saveMode(context, outcome.mode)
+                    ExportPreferencesStore.saveFileName(context, originalFileName)
                     val kb = (outcome.bytes + 1023) / 1024
                     val modeNote = if (outcome.mode == BackupSecurityMode.HARDWARE_ID_LOCK) {
                         "Hardware ID Lock (only this device can import it)"

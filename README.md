@@ -11,7 +11,7 @@ Native Android VPN client (Kotlin + Jetpack Compose) with a Teal/White UI, a rea
 | VPN | `BdVpnService` extends `android.net.VpnService`. Captures IPv4 through a TUN device (`10.111.0.2/32`, default route, DNS 1.1.1.1 / 9.9.9.9). |
 | Data path | `Tun2Socks` (pure Kotlin) terminates TCP in-process with MSS/window-scale negotiation, receiver-window flow control, RTT-based retransmission backoff and bounded out-of-order buffering, forwards each flow through the active proxy connector, and carries DNS over persistent pipelined DNS-over-TCP connections (`DnsForwarder`, bounded-TTL cache) through the same tunnel. |
 | Counters | Session download/upload speed and totals are counted once at the real TUN interface boundary (bytes read from TUN = upload, bytes written to TUN = download, all protocols) with no synthetic traffic. Monthly usage is cumulative across sessions, stored reliably on-device, and reset to zero automatically on the 1st of each month. |
-| VLESS | Xray-core outbound (26.12.22), TCP or WebSocket, TLS or none, with VLESS Encryption (`encryption=none` for TLS, `mlkem768x25519plus…` key for NonTLS without TLS). Raw `vless://` links and full account cards can be pasted from Servers → **Paste Link / Account Text** or imported from `.vdns`. |
+| VLESS | Xray-core outbound (26.12.22), TCP or WebSocket, TLS or none. Standard VLESS uses `encryption=none`; when the server requires VLESS Encryption, the server-supplied `mlkem768x25519plus…` key is preserved verbatim. Raw `vless://` links and full account cards can be pasted from Servers → **Paste Link / Account Text** or imported from `.vdns`. |
 | VMess | Xray-core outbound, AEAD (`alterId` 0 recommended), selectable VMess security/cipher (`auto`, `aes-128-gcm`, `chacha20-poly1305`, `none`, `zero`), TCP or WebSocket, TLS or none. |
 | Trojan | Xray-core outbound, TCP or WebSocket, TLS or none. |
 | SSH | sshj, every flow becomes a real SSH `direct-tcpip` channel. |
@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.71-release.apk`, 89,755,287 bytes,
-SHA-256 `7506e211dc08a043868350d253cd20f5e2530cd8f60ad3f77056269c8a5945b7`
-(versionCode 72 / versionName 1.0.71); prior artifacts including
-`bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-v1.0.72-release.apk`, 89,756,271 bytes,
+SHA-256 `ea8e8b4f90891ef132d3d0d725b73696553ad1842eb2026ba648de4b677a55f2`
+(versionCode 73 / versionName 1.0.72); prior artifacts including
+`bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
@@ -113,6 +113,19 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.72 VLESS compatibility and Export Config preferences:
+- VLESS: standard `encryption=none` profiles now import, save and validate
+  with or without TLS; server-supplied ML-KEM values (`mlkem768x25519plus…`)
+  remain supported and are preserved verbatim. Xray security restrictions are
+  not bypassed; configurations rejected by Xray remain unclaimed for VPN
+  connectivity.
+- Export Config: the latest backup filename and last successfully used
+  security mode (Password Only Lock / Hardware ID Lock) are remembered in
+  app-private preferences across app restarts and prefilled when the dialog
+  opens. Preferences are saved only after a successful export (filename is
+  also remembered once validated for review). Backup `.bd` format, encryption,
+  password storage, Hardware ID binding and import compatibility are unchanged.
 
 v1.0.71 connection-stability fixes:
 - `Tun2Socks`: detect a peer TCP window stalled at zero for 60 s and reset

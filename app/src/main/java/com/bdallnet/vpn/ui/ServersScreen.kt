@@ -1731,7 +1731,10 @@ private fun initialExpiryDays(profile: Profile?): String {
     return ((remaining + DAY_MS - 1L) / DAY_MS).toString()
 }
 
-/** Mirrors Xray's parseVLESSEncryption so bad keys fail before connect. */
+/**
+ * Validates an optional VLESS encryption value. Standard VLESS uses "none"
+ * (with TLS or without); ML-KEM values are validated but kept verbatim.
+ */
 private fun vlessEncryptionReason(raw: String): String? {
     val value = raw.trim()
     if (value.equals("none", ignoreCase = true)) return null
@@ -1791,15 +1794,9 @@ private fun validate(profile: Profile): String? {
     }
 
     return when (profile.protocol) {
-        Protocol.VLESS -> {
-            val enc = profile.vlessEncryption.trim().ifBlank { "none" }
-            when {
-                profile.uuid.isBlank() -> "UUID is required for VLESS"
-                profile.security.equals("none", ignoreCase = true) &&
-                    enc.equals("none", ignoreCase = true) ->
-                    "VLESS without TLS needs the server's ML-KEM encryption key (security=mlkem768x25519plus…)"
-                else -> vlessEncryptionReason(enc)
-            }
+        Protocol.VLESS -> when {
+            profile.uuid.isBlank() -> "UUID is required for VLESS"
+            else -> vlessEncryptionReason(profile.vlessEncryption)
         }
         Protocol.VMESS ->
             if (profile.uuid.isBlank()) "UUID is required for VMess" else null

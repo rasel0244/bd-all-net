@@ -58,6 +58,7 @@ import androidx.compose.ui.window.Dialog
 import com.bdallnet.vpn.data.BackupManager
 import com.bdallnet.vpn.data.BackupSecurityMode
 import com.bdallnet.vpn.data.ExportPasswordStore
+import com.bdallnet.vpn.data.ExportPreferencesStore
 import com.bdallnet.vpn.ui.theme.BdColors
 import com.bdallnet.vpn.util.HardwareId
 import java.util.Locale
@@ -168,8 +169,12 @@ fun ExportConfigDialog(
     val clipboard = LocalClipboardManager.current
     val hardwareId = remember { HardwareId.raw(context) }
 
-    var mode by remember { mutableStateOf(BackupSecurityMode.HARDWARE_ID_LOCK) }
-    var fileName by remember { mutableStateOf("") }
+    var mode by remember {
+        mutableStateOf(
+            ExportPreferencesStore.loadMode(context) ?: BackupSecurityMode.HARDWARE_ID_LOCK
+        )
+    }
+    var fileName by remember { mutableStateOf(ExportPreferencesStore.loadFileName(context).orEmpty()) }
     var fileNameError by remember { mutableStateOf<String?>(null) }
     var password by remember { mutableStateOf(ExportPasswordStore.load(context).orEmpty()) }
     var showPassword by remember { mutableStateOf(false) }
@@ -432,6 +437,7 @@ fun ExportConfigDialog(
                                     error = passwordProblem
                                 } else {
                                     fileName = normalizeBackupFileName(fileName)
+                                    ExportPreferencesStore.saveFileName(context, fileName)
                                     ExportPasswordStore.save(context, password)
                                     summaryStage = true
                                 }

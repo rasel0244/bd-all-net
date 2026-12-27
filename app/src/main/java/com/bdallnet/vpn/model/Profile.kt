@@ -134,7 +134,8 @@ data class Profile(
     val password: String = "",
     /**
      * VLESS encryption value passed to Xray (`users[].encryption`).
-     * "none" for VLESS+TLS; a `mlkem768x25519plus...` key for VLESS without TLS.
+     * "none" for standard VLESS (TLS or non-TLS); a server-supplied
+     * `mlkem768x25519plus...` key when the server requires VLESS Encryption.
      */
     val vlessEncryption: String = "none",
     /** SSH login. */
