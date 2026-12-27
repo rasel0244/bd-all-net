@@ -24,7 +24,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
@@ -62,8 +64,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -993,6 +999,12 @@ fun ProfileEditorDialog(
 ) {
     var draft by remember { mutableStateOf(initial ?: Profile()) }
     var error by remember { mutableStateOf<String?>(null) }
+    // Raw editable text for derived numeric fields so the exact user-entered
+    // value is displayed and committed without snap-back or rounding.
+    var portText by remember { mutableStateOf((initial ?: Profile()).port.toString()) }
+    var alterIdText by remember { mutableStateOf((initial ?: Profile()).alterId.toString()) }
+    var expiryDaysText by remember { mutableStateOf(initialExpiryDays(initial)) }
+    var expiryEdited by remember { mutableStateOf(false) }
     val isNew = initial == null
     // Every shipped protocol remains creatable and editable: VLESS, VMess,
     // Trojan, SSH and SlowDNS.
@@ -1053,7 +1065,7 @@ fun ProfileEditorDialog(
                         modifier = Modifier
                             .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                             .fillMaxWidth(),
-                        colors = fieldColors()
+                        colors = editorFieldColors()
                     )
                     ExposedDropdownMenu(
                         expanded = protocolMenu,
@@ -1068,6 +1080,8 @@ fun ProfileEditorDialog(
                                         port = protocol.defaultPort,
                                         security = if (protocol.usesSsh) "none" else "tls"
                                     )
+                                    portText = protocol.defaultPort.toString()
+                                    error = null
                                     protocolMenu = false
                                 }
                             )
@@ -1081,22 +1095,29 @@ fun ProfileEditorDialog(
                     if (draft.protocol == Protocol.SLOWDNS) "Server IP / host" else "Server address",
                     draft.server,
                     KeyboardType.Uri
-                ) { update { copy(server = it.trim()) } }
-                Field("Port", draft.port.toString(), KeyboardType.Number) {
-                    update { copy(port = it.filter { c -> c.isDigit() }.toIntOrNull() ?: port) }
+                ) { update { copy(server = it) } }
+                Field("Port", portText, KeyboardType.Number, digitsOnly = true) { value ->
+                    portText = value
+                    update { copy(port = value.toIntOrNull() ?: 0) }
                 }
 
                 when (draft.protocol) {
                     Protocol.VLESS, Protocol.VMESS -> {
-                        Field("UUID", draft.uuid) { update { copy(uuid = it.trim()) } }
+                        Field("UUID", draft.uuid) { update { copy(uuid = it) } }
                         if (draft.protocol == Protocol.VLESS) {
                             Field("VLESS encryption (none or mlkem…)", draft.vlessEncryption) {
-                                update { copy(vlessEncryption = it.trim().ifBlank { "none" }) }
+                                update { copy(vlessEncryption = it) }
                             }
                         }
                         if (draft.protocol == Protocol.VMESS) {
-                            Field("Alter ID", draft.alterId.toString(), KeyboardType.Number) {
-                                update { copy(alterId = it.toIntOrNull() ?: 0) }
+                            Field(
+                                "Alter ID",
+                                alterIdText,
+                                KeyboardType.Number,
+                                digitsOnly = true
+                            ) { value ->
+                                alterIdText = value
+                                update { copy(alterId = value.toIntOrNull() ?: 0) }
                             }
                             VmessSecurityField(draft, ::update)
                         }
@@ -1107,12 +1128,12 @@ fun ProfileEditorDialog(
                         TransportFields(draft) { block -> update(block) }
                     }
                     Protocol.SSH -> {
-                        Field("Username", draft.username) { update { copy(username = it.trim()) } }
+                        Field("Username", draft.username) { update { copy(username = it) } }
                         Field("Password", draft.password) { update { copy(password = it) } }
                     }
                     Protocol.SLOWDNS -> {
                         Field("SSH username", draft.username) {
-                            update { copy(username = it.trim()) }
+                            update { copy(username = it) }
                         }
                         Field("SSH password", draft.password) {
                             update { copy(password = it) }
@@ -1120,12 +1141,21 @@ fun ProfileEditorDialog(
                     }
                 }
 
-                Field("Valid for (days, optional)", if (draft.expiresAt > 0) {
-                    ((draft.expiresAt - System.currentTimeMillis()) / 86_400_000L).toString()
-                } else "") { value ->
-                    val days = value.filter { it.isDigit() }.toLongOrNull() ?: 0L
+                Field(
+                    "Valid for (days, optional)",
+                    expiryDaysText,
+                    KeyboardType.Number,
+                    digitsOnly = true
+                ) { value ->
+                    expiryDaysText = value
+                    expiryEdited = true
+                    val days = value.toLongOrNull() ?: 0L
                     update {
-                        copy(expiresAt = if (days > 0) System.currentTimeMillis() + days * 86_400_000L else 0L)
+                        copy(
+                            expiresAt = if (days > 0L) {
+                                System.currentTimeMillis() + days * DAY_MS
+                            } else 0L
+                        )
                     }
                 }
 
@@ -1145,18 +1175,38 @@ fun ProfileEditorDialog(
                         shape = RoundedCornerShape(50),
                         color = BdColors.Teal,
                         modifier = Modifier.clickable {
-                            val problem = validate(draft)
+                            // Normalize saved values here (not while typing) so
+                            // editing, clearing and selection stay intact.
+                            val normalized = draft.copy(
+                                port = portText.toIntOrNull() ?: 0,
+                                alterId = alterIdText.toIntOrNull() ?: 0,
+                                expiresAt = if (expiryEdited) {
+                                    val days = expiryDaysText.toLongOrNull() ?: 0L
+                                    if (days > 0L) {
+                                        System.currentTimeMillis() + days * DAY_MS
+                                    } else 0L
+                                } else draft.expiresAt,
+                                server = draft.server.trim(),
+                                uuid = draft.uuid.trim(),
+                                username = draft.username.trim(),
+                                sni = draft.sni.trim(),
+                                wsPath = draft.wsPath.trim(),
+                                wsHost = draft.wsHost.trim(),
+                                resolver = draft.resolver.trim(),
+                                dnsDomain = draft.dnsDomain.trim(),
+                                publicKey = normalizePublicKey(draft.publicKey)
+                            )
+                            val prepared = normalized.copy(
+                                name = normalized.name.ifBlank { normalized.server },
+                                sni = normalized.sni.ifBlank { normalized.server },
+                                wsHost = normalized.wsHost.ifBlank { normalized.server },
+                                vlessEncryption = normalized.vlessEncryption.trim().ifBlank { "none" }
+                            )
+                            val problem = validate(prepared)
                             if (problem != null) {
                                 error = problem
                             } else {
-                                onSave(
-                                    draft.copy(
-                                        name = draft.name.ifBlank { draft.server },
-                                        sni = draft.sni.ifBlank { draft.server },
-                                        wsHost = draft.wsHost.ifBlank { draft.server },
-                                        vlessEncryption = draft.vlessEncryption.trim().ifBlank { "none" }
-                                    )
-                                )
+                                onSave(prepared)
                             }
                         }
                     ) {
@@ -1188,7 +1238,7 @@ private fun TransportFields(draft: Profile, update: (Profile.() -> Profile) -> U
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
-            colors = fieldColors()
+            colors = editorFieldColors()
         )
         ExposedDropdownMenu(expanded = securityMenu, onDismissRequest = { securityMenu = false }) {
             listOf("tls" to "TLS", "none" to "None").forEach { (value, label) ->
@@ -1233,7 +1283,7 @@ private fun VmessSecurityField(
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
-            colors = fieldColors()
+            colors = editorFieldColors()
         )
         ExposedDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             options.forEach { (value, label) ->
@@ -1285,7 +1335,7 @@ private fun SlowDnsTypeRow(dnsType: DnsType, hcMode: Boolean) {
             )
         },
         modifier = Modifier.fillMaxWidth(),
-        colors = fieldColors()
+        colors = editorFieldColors()
     )
 }
 
@@ -1298,6 +1348,7 @@ private fun SlowDnsSettingsFields(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var resolverMenu by remember { mutableStateOf(false) }
+    var mtuText by remember { mutableStateOf(draft.mtu.toString()) }
     ExposedDropdownMenuBox(expanded = resolverMenu, onExpandedChange = { resolverMenu = it }) {
         OutlinedTextField(
             value = draft.resolverMode.label,
@@ -1308,7 +1359,7 @@ private fun SlowDnsSettingsFields(
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
-            colors = fieldColors()
+            colors = editorFieldColors()
         )
         ExposedDropdownMenu(expanded = resolverMenu, onDismissRequest = { resolverMenu = false }) {
             ResolverMode.entries.forEach { mode ->
@@ -1335,7 +1386,7 @@ private fun SlowDnsSettingsFields(
     Spacer(Modifier.height(10.dp))
     if (draft.resolverMode == ResolverMode.MANUAL) {
         Field("Resolver address (host or host:port)", draft.resolver, KeyboardType.Uri) {
-            update { copy(resolver = it.trim()) }
+            update { copy(resolver = it) }
         }
     } else {
         Text(
@@ -1347,10 +1398,10 @@ private fun SlowDnsSettingsFields(
     }
 
     Field("Nameserver (SlowDNS tunnel domain)", draft.dnsDomain, KeyboardType.Uri) {
-        update { copy(dnsDomain = it.trim()) }
+        update { copy(dnsDomain = it) }
     }
     Field("Public Key (64 hex characters)", draft.publicKey) {
-        update { copy(publicKey = it.trim().replace(":", "").replace(" ", "")) }
+        update { copy(publicKey = it) }
     }
 
     Row(
@@ -1383,8 +1434,14 @@ private fun SlowDnsSettingsFields(
     }
     Spacer(Modifier.height(8.dp))
     if (draft.hcMode) {
-        Field("MTU (DNS/EDNS, default 1232)", draft.mtu.toString(), KeyboardType.Number) { value ->
-            val parsed = value.filter { it.isDigit() }.toIntOrNull()
+        Field(
+            "MTU (DNS/EDNS, default 1232)",
+            mtuText,
+            KeyboardType.Number,
+            digitsOnly = true
+        ) { value ->
+            mtuText = value
+            val parsed = value.toIntOrNull()
             update { copy(mtu = parsed?.coerceIn(512, 4096) ?: mtu) }
         }
     }
@@ -1402,7 +1459,7 @@ private fun SlowDnsSettingsFields(
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                 .fillMaxWidth(),
-            colors = fieldColors()
+            colors = editorFieldColors()
         )
         ExposedDropdownMenu(expanded = typeMenu, onDismissRequest = { typeMenu = false }) {
             DnsType.menuEntries.forEach { type ->
@@ -1538,20 +1595,115 @@ private fun Field(
     label: String,
     value: String,
     keyboardType: KeyboardType = KeyboardType.Text,
+    digitsOnly: Boolean = false,
+    wrap: Boolean = !digitsOnly,
     onChange: (String) -> Unit
 ) {
+    val focusManager = LocalFocusManager.current
+    var state by remember { mutableStateOf(TextFieldValue(value)) }
+    var lastReported by remember { mutableStateOf(value) }
+
+    // Adopt genuine external changes (e.g. protocol switch) without ever
+    // overwriting the exact text/cursor the user just typed.
+    if (value != lastReported) {
+        state = if (value == state.text) {
+            state
+        } else {
+            TextFieldValue(value, TextRange(value.length))
+        }
+        lastReported = value
+    }
+
     OutlinedTextField(
-        value = value,
-        onValueChange = onChange,
+        value = state,
+        onValueChange = { incoming ->
+            val old = incoming.text
+            val clean = if (digitsOnly) {
+                old.filter { it.isDigit() }
+            } else {
+                old.replace("\n", "").replace("\r", "")
+            }
+            val sanitized = if (clean == old) {
+                incoming
+            } else {
+                fun kept(ch: Char): Boolean =
+                    if (digitsOnly) ch.isDigit() else ch != '\n' && ch != '\r'
+                fun mapOffset(offset: Int): Int {
+                    var count = 0
+                    val limit = offset.coerceIn(0, old.length)
+                    for (i in 0 until limit) {
+                        if (kept(old[i])) count++
+                    }
+                    return count
+                }
+                val start = mapOffset(incoming.selection.start)
+                val end = mapOffset(incoming.selection.end)
+                TextFieldValue(text = clean, selection = TextRange(start, end))
+            }
+            state = sanitized
+            lastReported = clean
+            onChange(clean)
+        },
         label = { Text(label) },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        singleLine = !wrap,
+        maxLines = if (wrap) 6 else 1,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = keyboardType,
+            imeAction = ImeAction.Done
+        ),
+        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
         modifier = Modifier
             .fillMaxWidth()
             .padding(bottom = 10.dp),
-        colors = fieldColors()
+        colors = editorFieldColors()
     )
 }
+
+@Composable
+private fun editorFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = BdColors.Ink,
+    unfocusedTextColor = BdColors.Ink,
+    disabledTextColor = BdColors.Muted,
+    errorTextColor = BdColors.Ink,
+    focusedContainerColor = Color.White,
+    unfocusedContainerColor = Color.White,
+    disabledContainerColor = Color.White,
+    errorContainerColor = Color.White,
+    cursorColor = BdColors.Teal,
+    errorCursorColor = BdColors.Danger,
+    selectionColors = TextSelectionColors(
+        handleColor = BdColors.Teal,
+        backgroundColor = BdColors.Teal.copy(alpha = 0.24f)
+    ),
+    focusedBorderColor = BdColors.Teal,
+    unfocusedBorderColor = BdColors.Stroke,
+    disabledBorderColor = BdColors.Stroke,
+    errorBorderColor = BdColors.Danger,
+    focusedLabelColor = BdColors.Teal,
+    unfocusedLabelColor = BdColors.InkSoft,
+    disabledLabelColor = BdColors.Muted,
+    errorLabelColor = BdColors.Danger,
+    focusedPlaceholderColor = BdColors.Muted,
+    unfocusedPlaceholderColor = BdColors.Muted,
+    disabledPlaceholderColor = BdColors.Muted,
+    errorPlaceholderColor = BdColors.Danger,
+    focusedLeadingIconColor = BdColors.Teal,
+    unfocusedLeadingIconColor = BdColors.InkSoft,
+    disabledLeadingIconColor = BdColors.Muted,
+    errorLeadingIconColor = BdColors.Danger,
+    focusedTrailingIconColor = BdColors.Teal,
+    unfocusedTrailingIconColor = BdColors.InkSoft,
+    disabledTrailingIconColor = BdColors.Muted,
+    errorTrailingIconColor = BdColors.Danger,
+    focusedPrefixColor = BdColors.Ink,
+    unfocusedPrefixColor = BdColors.Ink,
+    disabledPrefixColor = BdColors.Muted,
+    errorPrefixColor = BdColors.Ink,
+    focusedSuffixColor = BdColors.Ink,
+    unfocusedSuffixColor = BdColors.Ink,
+    disabledSuffixColor = BdColors.Muted,
+    errorSuffixColor = BdColors.Ink
+)
 
 @Composable
 private fun fieldColors() = OutlinedTextFieldDefaults.colors(
@@ -1567,6 +1719,17 @@ private fun fieldColors() = OutlinedTextFieldDefaults.colors(
 )
 
 private val HEX64 = Regex("^[0-9a-fA-F]{64}$")
+private const val DAY_MS = 86_400_000L
+
+private fun normalizePublicKey(raw: String): String =
+    raw.trim().replace(":", "").replace(" ", "")
+
+private fun initialExpiryDays(profile: Profile?): String {
+    if (profile == null || profile.expiresAt <= 0L) return ""
+    val remaining = profile.expiresAt - System.currentTimeMillis()
+    if (remaining <= 0L) return "0"
+    return ((remaining + DAY_MS - 1L) / DAY_MS).toString()
+}
 
 /** Mirrors Xray's parseVLESSEncryption so bad keys fail before connect. */
 private fun vlessEncryptionReason(raw: String): String? {
@@ -1601,11 +1764,12 @@ private fun validate(profile: Profile): String? {
     if (profile.port !in 1..65535) return "Port must be 1-65535"
 
     val hasNameserver = profile.dnsDomain.isNotBlank()
-    val hasPublicKey = profile.publicKey.isNotBlank()
+    val normalizedPublicKey = normalizePublicKey(profile.publicKey)
+    val hasPublicKey = normalizedPublicKey.isNotBlank()
     if (hasNameserver != hasPublicKey) {
         return "Nameserver and Public Key must both be set, or both left empty"
     }
-    if (hasPublicKey && !HEX64.matches(profile.publicKey.trim())) {
+    if (hasPublicKey && !HEX64.matches(normalizedPublicKey)) {
         return "Public Key must be exactly 64 hexadecimal characters"
     }
     val typeSupported = if (profile.hcMode) profile.dnsType.hcSupported else profile.dnsType.supported

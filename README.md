@@ -94,16 +94,45 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.59-release.apk`, 68,968,991 bytes,
-SHA-256 `799358ea122f82879710564691e8e0e2fcc1f1d7eacc9a2eed185dd205d455eb`
-(versionCode 60 / versionName 1.0.59); prior artifacts including
-`bd-all-net-v1.0.58-release.apk`, `bd-all-net-v1.0.57-release.apk`,
-`bd-all-net-v1.0.56-release.apk`, `bd-all-net-v1.0.55-release.apk`,
-`bd-all-net-v1.0.53-release.apk` and older are kept.
+`bd-all-net-v1.0.60-release.apk`, 68,978,167 bytes,
+SHA-256 `fbd236ccfc692e1abfc41ed4c3c6173e9fefabf1b42813f3132f7c592d3bef55`
+(versionCode 61 / versionName 1.0.60); prior artifacts including
+`bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
+`bd-all-net-v1.0.57-release.apk`, `bd-all-net-v1.0.56-release.apk`,
+`bd-all-net-v1.0.55-release.apk`, `bd-all-net-v1.0.53-release.apk` and older
+are kept.
 
 Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is arm64-v8a only (matching the shipped cores).
+
+v1.0.60 Add/Edit Server dialog input fixes:
+- Only Add/Edit Server dialog input fields changed in app code
+  (`ServersScreen.kt`); all server fields, validation messages, save
+  functionality, UI design, stored profiles/data and other screens are
+  unchanged.
+- Numeric inputs now keep their exact typed text in local state: the
+  “Valid for (days, optional)” field displays and saves `7` as `7` (no
+  timestamp truncation to `6`), Port/Alter ID/MTU clearing no longer snaps
+  back, and values are parsed/validated at save. Existing expiry timestamps
+  are preserved when the days field is untouched; reopening shows the same
+  day count.
+- Text fields no longer transform/trim/filter the value on every keystroke.
+  Existing text stays fully visible (long values wrap up to 6 lines), can be
+  selected, cleared, edited and deleted normally; server/username/SNI/WS
+  fields are trimmed and Public Key colons/spaces stripped only when saving
+  (validation accepts the same cleaned key as before).
+- Inputs use `TextFieldValue` to preserve cursor position and selection
+  through Select All, Backspace, copy/paste and text replacement.
+- Added explicit IME Done action with focus clear, readable Ink text color,
+  teal cursor and selection handles, full focused/unfocused/error/disabled
+  label/border/container colors in the editor, and standard floating
+  labels without overlap.
+- Build PASS, lintRelease 0 errors, `apksigner` v2 PASS (same signer
+  `acfc3a7c…62d7d`), `aapt2` minSdk 28 / targetSdk 35 / versionCode 61 /
+  versionName 1.0.60 PASS. On-device input/visual validation on Android 9–17
+  is NOT TESTED / BLOCKED from Termux (no adb/device transport). Backup
+  before edit: `bd-all-net-backups/v1060-server-dialog-inputs-20261226T203721Z/`.
 
 v1.0.59 welcome screen refresh (approved demo):
 - Only the welcome screen (`TelegramJoinScreen.kt`) changed in app code;
