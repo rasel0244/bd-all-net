@@ -16,14 +16,20 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,6 +43,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -398,6 +407,7 @@ private const val CONNECTED_POPUP_ANIM_MS = 280
 
 @Composable
 private fun ConnectedSuccessPopup(visible: Boolean) {
+    val pillShape = RoundedCornerShape(50)
     Box(Modifier.fillMaxSize()) {
         AnimatedVisibility(
             visible = visible,
@@ -424,21 +434,54 @@ private fun ConnectedSuccessPopup(visible: Boolean) {
                     .padding(bottom = 96.dp),
                 contentAlignment = Alignment.BottomCenter
             ) {
-                Surface(
-                    shape = RoundedCornerShape(28.dp),
-                    color = Color.White,
-                    border = BorderStroke(1.dp, BdColors.TealChip),
-                    shadowElevation = 10.dp,
-                    tonalElevation = 0.dp
+                Box(
+                    modifier = Modifier
+                        .background(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    Color(0xFF16B889).copy(alpha = 0.26f),
+                                    Color(0xFF16B889).copy(alpha = 0f)
+                                )
+                            ),
+                            shape = pillShape
+                        )
+                        .padding(14.dp)
                 ) {
-                    Text(
-                        text = "✅ Successfully Connected",
-                        color = BdColors.TealDeep,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .shadow(
+                                elevation = 12.dp,
+                                shape = pillShape,
+                                ambientColor = Color(0xFF0A8F69),
+                                spotColor = Color(0xFF16B889)
+                            )
+                            .clip(pillShape)
+                            .background(
+                                brush = Brush.linearGradient(
+                                    colors = listOf(
+                                        Color(0xFF3AD9AC),
+                                        Color(0xFF16B889),
+                                        Color(0xFF0A8F69)
+                                    )
+                                )
+                            )
+                            .padding(horizontal = 24.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Successfully Connected",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }

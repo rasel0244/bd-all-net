@@ -94,17 +94,31 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.61-release.apk`, 68,978,811 bytes,
-SHA-256 `68b19d5a44fc58a1b62f49b3fce53ffb38f2eb2164621867320f2701e8f28728`
-(versionCode 62 / versionName 1.0.61); prior artifacts including
-`bd-all-net-v1.0.60-release.apk`, `bd-all-net-v1.0.59-release.apk`,
-`bd-all-net-v1.0.58-release.apk`, `bd-all-net-v1.0.57-release.apk`,
-`bd-all-net-v1.0.56-release.apk`, `bd-all-net-v1.0.55-release.apk`,
-`bd-all-net-v1.0.53-release.apk` and older are kept.
+`bd-all-net-v1.0.62-release.apk`, 68,979,579 bytes,
+SHA-256 `2bfe5337913a561d87c1a6a23715c74f0fd204a8ab3abf2232673fc3b53a3d16`
+(versionCode 63 / versionName 1.0.62); prior artifacts including
+`bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
+`bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
+`bd-all-net-v1.0.57-release.apk`, `bd-all-net-v1.0.56-release.apk`,
+`bd-all-net-v1.0.55-release.apk`, `bd-all-net-v1.0.53-release.apk` and older
+are kept.
 
 Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is arm64-v8a only (matching the shipped cores).
+
+v1.0.62 connection popup gradient styling:
+- Updated only `ConnectedSuccessPopup` in `AppRoot.kt`: rounded pill now uses
+  the CONNECTED button's green-to-teal gradient (`#3AD9AC -> #16B889 ->
+  #0A8F69`), white checkmark icon, bold white "Successfully Connected" text,
+  subtle green radial glow and colored soft shadow. No emoji text or extra
+  content.
+- Existing bottom-to-top slide-in, exact 2-second hold, smooth slide-down
+  exit, position and once-per-connection trigger unchanged. VPN logic,
+  connection behavior and all other UI unchanged.
+- Build PASS, lintRelease 0 errors. Device visual check NOT TESTED / BLOCKED
+  from Termux (no adb/device transport).
+- Backup before edit: `bd-all-net-backups/v1062-connected-popup-gradient-20261227T025645Z/`.
 
 v1.0.61 connection success popup:
 - Replaced the old center "Enjoy 😎" dialog with a clean rounded bottom-center
