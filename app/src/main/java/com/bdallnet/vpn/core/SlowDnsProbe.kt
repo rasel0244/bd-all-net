@@ -1226,6 +1226,7 @@ object SlowDnsProbe {
             )
         }
         var socket: DatagramSocket? = null
+        var closeOnCancel: (() -> Unit)? = null
         try {
             val address = literalAddress(hp.host)
                 ?: return DnsAnswer(false, -1, 0, 0, "invalid resolver IP ${hp.host}")
@@ -1252,7 +1253,9 @@ object SlowDnsProbe {
             if (protectedOk == false) {
                 LogStore.warn("SlowDNS: VpnService.protect returned false for DNS probe socket")
             }
-            signal?.onCancel { runCatching { socket?.close() } }
+            val closeSocket: () -> Unit = { runCatching { s.close() } }
+            closeOnCancel = closeSocket
+            signal?.onCancel(closeSocket)
             s.soTimeout = timeoutMs
             s.send(DatagramPacket(packet, packet.size, InetSocketAddress(address, hp.port)))
             val buffer = ByteArray(4096)
@@ -1296,6 +1299,7 @@ object SlowDnsProbe {
             val elapsed = (System.nanoTime() - started) / 1_000_000L
             return DnsAnswer(false, -1, 0, elapsed, t.message ?: t.javaClass.simpleName)
         } finally {
+            closeOnCancel?.let { signal?.removeOnCancel(it) }
             runCatching { socket?.close() }
         }
     }
@@ -1490,6 +1494,7 @@ object SlowDnsProbe {
         var process: Process? = null
         var reader: Thread? = null
         var socket: Socket? = null
+        var cancelProcess: (() -> Unit)? = null
         val output = StringBuilder()
         try {
             val localPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
@@ -1523,7 +1528,9 @@ object SlowDnsProbe {
                 return TunnelCheck(false, System.currentTimeMillis() - started, "could not start dnstt: ${t.message}")
             }
             process = p
-            signal?.onCancel { runCatching { p.destroy() } }
+            val destroyOnCancel: () -> Unit = { runCatching { p.destroy() } }
+            cancelProcess = destroyOnCancel
+            signal?.onCancel(destroyOnCancel)
             reader = Thread({
                 try {
                     p.inputStream.bufferedReader().use { br ->
@@ -1546,7 +1553,8 @@ object SlowDnsProbe {
                 signal?.throwIfCancelled()
                 val s = Socket()
                 socket = s
-                signal?.onCancel { runCatching { s.close() } }
+                val closeOnCancel: () -> Unit = { runCatching { s.close() } }
+                signal?.onCancel(closeOnCancel)
                 try {
                     s.connect(InetSocketAddress("127.0.0.1", localPort), 250)
                     val remaining = maxOf(250, (deadline - System.currentTimeMillis()).toInt())
@@ -1595,6 +1603,8 @@ object SlowDnsProbe {
                     runCatching { s.close() }
                 } catch (_: Throwable) {
                     runCatching { s.close() }
+                } finally {
+                    signal?.removeOnCancel(closeOnCancel)
                 }
                 if (System.currentTimeMillis() >= deadline) break
                 Thread.sleep(120)
@@ -1619,6 +1629,7 @@ object SlowDnsProbe {
                 t.message ?: t.javaClass.simpleName
             )
         } finally {
+            cancelProcess?.let { signal?.removeOnCancel(it) }
             runCatching { socket?.close() }
             val p = process
             if (p != null) {

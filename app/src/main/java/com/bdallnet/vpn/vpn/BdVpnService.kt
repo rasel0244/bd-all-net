@@ -569,8 +569,13 @@ class BdVpnService : VpnService() {
         if (!notify) return
         val message = s.failureMessage ?: return
         LogStore.warn(message)
-        s.token.cancel()
-        if (s.worker !== Thread.currentThread()) runCatching { s.worker?.interrupt() }
+        // Cancellation callbacks may close sockets or stop native cores; keep
+        // that work off the main thread so a connect timeout can never turn
+        // into an ANR while the worker unwinds.
+        Thread({
+            s.token.cancel()
+            if (s.worker !== Thread.currentThread()) runCatching { s.worker?.interrupt() }
+        }, "vpn-timeout-cancel").apply { isDaemon = true }.start()
     }
 
     private fun runConnect(s: ConnectSession) {

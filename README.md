@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.70-release.apk`, 89,747,739 bytes,
-SHA-256 `323e57256b4e0b1ed57b14e64bc2c0e9e719066acfcb61abc3049382992b1c47`
-(versionCode 71 / versionName 1.0.70); prior artifacts including
-`bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-v1.0.71-release.apk`, 89,755,287 bytes,
+SHA-256 `7506e211dc08a043868350d253cd20f5e2530cd8f60ad3f77056269c8a5945b7`
+(versionCode 72 / versionName 1.0.71); prior artifacts including
+`bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
@@ -113,6 +113,33 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.71 connection-stability fixes:
+- `Tun2Socks`: detect a peer TCP window stalled at zero for 60 s and reset
+  the flow instead of silently dropping already-received bytes; fast
+  retransmit after three duplicate ACKs; `closeNow()` wakes blocked
+  `sendData()` waiters; removed nullable queue-peek warnings.
+- `BdVpnService`: connect-timeout cancellation and worker interrupt now run on
+  a daemon thread instead of the main thread.
+- `Cancellation` / `SlowDnsProbe`: added `removeOnCancel()`; DNS probe UDP
+  sockets and tunnel-check processes/sockets unregister their cancel callbacks
+  in `finally`.
+- `SlowDnsBenchmark`: HC RX/VX/FT benchmark cancellation stops native/IO
+  resources asynchronously via `stopAsync()` and always removes the parent
+  cancel callback.
+- `Connectors`: `CancellableSocketFactory` tracks created sockets with one
+  cancel callback, removes closed sockets, and fails fast after cancellation;
+  `SshConnector` now closes SSH channels on a daemon pool instead of blocking
+  callers on sshj's peer-close wait (up to the 15 s SSH connection timeout),
+  preventing timer/DNS-worker stalls and slow teardown.
+- `NativeCores`: `waitForTcpPort()` exits immediately on thread interrupt or
+  cancellation instead of polling the full 15 s startup budget.
+- All VPN protocols (VLESS, VMess, Trojan, SSH, standard SlowDNS and HC
+  RX/VX/FT), native cores, server configurations, ports, profiles, credentials,
+  UI, package name and signing identity are unchanged. Build, lint and
+  ABI/signing verification passed; on-device stability/throughput benchmarking
+  was not possible on the build host (no adb device transport), so no measured
+  speed or stability improvement is claimed.
 
 v1.0.70 data-path performance and accounting optimization:
 - `Tun2Socks` now reuses a lock-guarded packet assembly buffer for TCP

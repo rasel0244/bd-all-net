@@ -14,7 +14,13 @@ import java.net.Socket
 import javax.net.SocketFactory
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** A bidirectional byte stream owned by one tunnelled TCP connection. */
 class Duplex(
@@ -154,13 +160,36 @@ class Socks5Connector(
 private class CancellableSocketFactory(
     private val signal: CancellationSignal?
 ) : SocketFactory() {
+    private val sockets: MutableSet<Socket> =
+        Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+
+    private val cancelCallback: () -> Unit = {
+        val snapshot = sockets.toList()
+        sockets.clear()
+        snapshot.forEach { runCatching { it.close() } }
+    }
+
+    init {
+        signal?.onCancel(cancelCallback)
+    }
+
     private fun create(): Socket {
-        val socket = Socket()
+        val socket = object : Socket() {
+            override fun close() {
+                sockets.remove(this)
+                super.close()
+            }
+        }
         // Low-latency small packets and dead-peer detection on mobile links;
         // no protocol or server setting changes.
         runCatching { socket.tcpNoDelay = true }
         runCatching { socket.keepAlive = true }
-        signal?.onCancel { runCatching { socket.close() } }
+        sockets.add(socket)
+        if (signal?.isCancelled == true) {
+            sockets.remove(socket)
+            runCatching { socket.close() }
+            throw ConnectionCancelledException()
+        }
         return socket
     }
 
@@ -206,12 +235,12 @@ class SshConnector(private val client: SSHClient) : ProxyConnector {
         channel.setAutoExpand(true)
         channels.add(channel)
         if (closed.get()) {
-            if (channels.remove(channel)) runCatching { channel.close() }
+            if (channels.remove(channel)) closeChannelAsync(channel)
             throw IOException("SSH tunnel is closed")
         }
         return Duplex(channel.inputStream, channel.outputStream) {
             channels.remove(channel)
-            runCatching { channel.close() }
+            closeChannelAsync(channel)
         }
     }
 
@@ -219,12 +248,41 @@ class SshConnector(private val client: SSHClient) : ProxyConnector {
         if (!closed.compareAndSet(false, true)) return
         val snapshot = channels.toList()
         channels.clear()
-        snapshot.forEach { runCatching { it.close() } }
+        // sshj's Channel.close() waits up to the SSH connection timeout for
+        // the peer's CHANNEL_CLOSE. Never run that wait on the tunnel timer,
+        // DNS worker or teardown threads: close channels off-thread and let
+        // disconnect() unblock them immediately.
+        snapshot.forEach { closeChannelAsync(it) }
         runCatching { client.disconnect() }
         runCatching { client.close() }
     }
 
     companion object {
+        private val closeCount = AtomicInteger(1)
+        private val closePool = ThreadPoolExecutor(
+            0,
+            64,
+            30L,
+            TimeUnit.SECONDS,
+            SynchronousQueue(),
+            ThreadFactory { r ->
+                Thread(r, "ssh-close-${closeCount.getAndIncrement()}").apply { isDaemon = true }
+            }
+        )
+
+        private fun closeChannelAsync(channel: Closeable) {
+            val task = Runnable { runCatching { channel.close() } }
+            try {
+                closePool.execute(task)
+            } catch (_: RejectedExecutionException) {
+                runCatching {
+                    Thread(task, "ssh-close-${closeCount.getAndIncrement()}").apply {
+                        isDaemon = true
+                    }.start()
+                }
+            }
+        }
+
         fun connect(
             host: String,
             port: Int,

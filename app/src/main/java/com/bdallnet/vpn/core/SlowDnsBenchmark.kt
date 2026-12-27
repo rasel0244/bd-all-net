@@ -283,7 +283,11 @@ object SlowDnsBenchmark {
         signal?.throwIfCancelled()
         val resources = ModeResources()
         val child = CancellationSignal()
-        signal?.onCancel { child.cancel() }
+        // Cancel callbacks run synchronously on whatever thread cancels the
+        // session (the connect timeout handler runs on the main thread), so
+        // never block them while stopping native processes.
+        val cancelChild: () -> Unit = { child.cancel() }
+        signal?.onCancel(cancelChild)
         val executor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "hc-bench-${type.name}").apply { isDaemon = true }
         }
@@ -294,12 +298,14 @@ object SlowDnsBenchmark {
             var connector: ProxyConnector? = null
             try {
                 child.throwIfCancelled()
-                runner = DnsttRunner(context)
-                resources.runner.set(runner)
-                child.onCancel { runner.stop() }
-                val port = runner.start(profile, resolver, type)
+                val createdRunner = DnsttRunner(context)
+                runner = createdRunner
+                resources.runner.set(createdRunner)
+                child.onCancel { stopAsync("dnstt") { createdRunner.stop() } }
+                val port = createdRunner.start(profile, resolver, type)
                 child.throwIfCancelled()
 
+                val activeConnector: ProxyConnector
                 if (profile.protocol == Protocol.SLOWDNS) {
                     val client = SshConnector.connect(
                         "127.0.0.1",
@@ -310,13 +316,13 @@ object SlowDnsBenchmark {
                     )
                     ssh = client
                     resources.ssh.set(client)
-                    child.onCancel { runCatching { client.close() } }
-                    connector = SshConnector(client)
+                    child.onCancel { stopAsync("ssh") { runCatching { client.close() } } }
+                    activeConnector = SshConnector(client)
                 } else {
                     val localXray = XrayRunner(context)
                     xray = localXray
                     resources.xray.set(localXray)
-                    child.onCancel { localXray.stop() }
+                    child.onCancel { stopAsync("xray") { localXray.stop() } }
                     val multiplex = profile.protocol == Protocol.VLESS ||
                         profile.protocol == Protocol.VMESS
                     val socksPort = localXray.start(
@@ -325,11 +331,14 @@ object SlowDnsBenchmark {
                         endpointPort = port,
                         multiplex = multiplex
                     )
-                    connector = Socks5Connector("127.0.0.1", socksPort)
+                    activeConnector = Socks5Connector("127.0.0.1", socksPort)
                 }
-                resources.connector.set(connector)
-                child.onCancel { runCatching { connector.close() } }
-                return@submit measureMode(connector, type, child)
+                connector = activeConnector
+                resources.connector.set(activeConnector)
+                child.onCancel {
+                    stopAsync("connector") { runCatching { activeConnector.close() } }
+                }
+                return@submit measureMode(activeConnector, type, child)
             } catch (t: Throwable) {
                 val cancelled = child.isCancelled || signal?.isCancelled == true ||
                     t is ConnectionCancelledException
@@ -359,7 +368,17 @@ object SlowDnsBenchmark {
             val cause = t.cause ?: t
             failed(type, cause.message ?: cause.javaClass.simpleName)
         } finally {
+            signal?.removeOnCancel(cancelChild)
             executor.shutdownNow()
+        }
+    }
+
+    private fun stopAsync(name: String, block: () -> Unit) {
+        runCatching {
+            Thread({ runCatching { block() } }, "hc-bench-$name-stop").apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 

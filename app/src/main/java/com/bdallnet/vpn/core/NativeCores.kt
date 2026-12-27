@@ -83,6 +83,9 @@ internal class ProcessTail(
 internal fun waitForTcpPort(port: Int, timeoutMs: Long, alive: () -> Boolean): Boolean {
     val deadline = System.currentTimeMillis() + timeoutMs
     while (System.currentTimeMillis() < deadline) {
+        // A cancelled connect interrupts its worker; stop polling at once
+        // instead of waiting out the full startup budget.
+        if (Thread.currentThread().isInterrupted) return false
         if (!alive()) return false
         try {
             java.net.Socket().use { s ->
@@ -92,7 +95,12 @@ internal fun waitForTcpPort(port: Int, timeoutMs: Long, alive: () -> Boolean): B
         } catch (_: Throwable) {
             // Poll a ready loopback listener promptly instead of waiting 150 ms
             // between checks; this shaves setup time without changing cores.
-            Thread.sleep(60)
+            try {
+                Thread.sleep(60)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
         }
     }
     return false

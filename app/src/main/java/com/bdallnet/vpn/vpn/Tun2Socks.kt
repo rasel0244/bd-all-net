@@ -256,7 +256,9 @@ class Tun2Socks(
         }
 
         session.lastActive.set(now)
-        if (flags and FLAG_ACK != 0) session.onAck(ack, window)
+        val pureAck = payloadLen == 0 &&
+            (flags and (FLAG_SYN or FLAG_FIN)) == 0
+        if (flags and FLAG_ACK != 0) session.onAck(ack, window, pureAck)
         if (payloadLen > 0) {
             session.onClientData(seq, p, payloadStart, payloadLen)
         }
@@ -554,6 +556,8 @@ class Tun2Socks(
         private var srtt = 0L
         private var rttvar = 0L
         private var rto = 1000L
+        private var dupAckCount = 0
+        private var lastFastRetransmitSeq = -1L
         private val synOptions: ByteArray = buildList<Byte> {
             add(2); add(4); add(((mss shr 8) and 0xFF).toByte()); add((mss and 0xFF).toByte())
             if (clientOpts.wsOffered) {
@@ -707,13 +711,17 @@ class Tun2Socks(
             rto = (srtt + 4 * rttvar).coerceIn(500L, 10_000L)
         }
 
-        fun onAck(ack: Long, window: Int) {
+        fun onAck(ack: Long, window: Int, pureAck: Boolean = false) {
             val scaled = (window.toLong() shl peerShift).coerceAtMost(MAX_IN_FLIGHT.toLong())
-            peerWindow = scaled.toInt()
+            val scaledWindow = scaled.toInt()
+            val previousWindow = peerWindow
+            peerWindow = scaledWindow
             val now = System.currentTimeMillis()
+            var fastResend: Sent? = null
             synchronized(unacked) {
+                val previousUna = sndUna
                 while (unacked.isNotEmpty()) {
-                    val first = unacked.peekFirst()
+                    val first = unacked.peekFirst() ?: break
                     if (seqLE(first.end, ack)) {
                         unacked.removeFirst()
                         if (first.retries == 0 && first.flags and FLAG_FIN == 0) {
@@ -721,8 +729,41 @@ class Tun2Socks(
                         }
                     } else break
                 }
+                val ackAdvanced = seqLT(previousUna, ack) && seqLE(ack, sndNxt)
                 if (seqLE(sndUna, ack) && seqLE(ack, sndNxt)) sndUna = ack
+                if (ackAdvanced) {
+                    dupAckCount = 0
+                    lastFastRetransmitSeq = -1L
+                } else if (pureAck && ack == sndUna &&
+                    previousWindow == scaledWindow && unacked.isNotEmpty()
+                ) {
+                    // Three duplicate ACKs mean the segment at sndUna was
+                    // probably lost while later segments arrived. Resend it
+                    // immediately instead of waiting for the RTO timer, which
+                    // is 1s+ on high-latency mobile links.
+                    dupAckCount++
+                    if (dupAckCount >= 3) {
+                        val first = unacked.peekFirst()
+                        if (first != null && first.payload.isNotEmpty() &&
+                            first.flags and FLAG_SYN == 0 &&
+                            first.seq != lastFastRetransmitSeq
+                        ) {
+                            lastFastRetransmitSeq = first.seq
+                            first.retries += 1
+                            first.sentAt = now
+                            fastResend = first
+                        }
+                        dupAckCount = 0
+                    }
+                }
                 (unacked as java.lang.Object).notifyAll()
+            }
+            fastResend?.let { resend ->
+                if (!closed) {
+                    writeTcp(dstIp, dstPort, srcIp, srcPort, resend.seq, rcvNxt,
+                        resend.flags, resend.payload,
+                        window = receiveWindowField(), options = resend.options)
+                }
             }
             if (!established && seqLE((ourIsn + 1) and SEQ_MASK, ack)) {
                 established = true
@@ -830,8 +871,9 @@ class Tun2Socks(
             var offset = 0
             while (offset < limit && running.get() && !closed) {
                 var sendLen = 0
+                var stalled = false
                 synchronized(unacked) {
-                    var waited = 0L
+                    val stallStart = System.currentTimeMillis()
                     while (running.get() && !closed) {
                         val win = minOf(peerWindow.toLong(), MAX_IN_FLIGHT.toLong())
                         val room = win - inFlight()
@@ -844,9 +886,19 @@ class Tun2Socks(
                         } catch (_: InterruptedException) {
                             return
                         }
-                        waited += 100
-                        if (waited > 60_000) return
+                        if (System.currentTimeMillis() - stallStart > 60_000) {
+                            stalled = true
+                            break
+                        }
                     }
+                }
+                if (stalled) {
+                    // Never silently drop already-received bytes when the peer
+                    // keeps its window closed for a minute; reset the flow so
+                    // the application sees a clean failure and can reconnect.
+                    log("TCP ${ipString(dstIp)}:$dstPort peer window stalled — resetting flow")
+                    reset()
+                    return
                 }
                 if (closed) return
                 if (sendLen <= 0) continue
@@ -887,6 +939,9 @@ class Tun2Socks(
 
         fun closeNow() {
             closed = true
+            synchronized(unacked) {
+                (unacked as java.lang.Object).notifyAll()
+            }
             runCatching { stream?.close() }
             stream = null
             sessions.remove(key)
@@ -981,6 +1036,8 @@ class Tun2Socks(
         "${ip[0].toInt() and 0xFF}.${ip[1].toInt() and 0xFF}.${ip[2].toInt() and 0xFF}.${ip[3].toInt() and 0xFF}"
 
     private fun seqLE(a: Long, b: Long): Boolean = ((b - a) and SEQ_MASK) < 0x80000000L
+
+    private fun seqLT(a: Long, b: Long): Boolean = a != b && seqLE(a, b)
 
     private fun ipChecksum(p: ByteArray, headerLen: Int): Int {
         var sum = 0

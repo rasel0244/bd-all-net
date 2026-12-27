@@ -32,6 +32,16 @@ class CancellationSignal {
         }
     }
 
+    /**
+     * Unregister a callback registered with [onCancel] once the resource it
+     * guards has been closed normally. Without this, per-query probe sockets
+     * and processes would accumulate in the signal queue for the whole
+     * connection attempt.
+     */
+    fun removeOnCancel(action: () -> Unit) {
+        callbacks.remove(action)
+    }
+
     fun cancel() {
         if (!cancelled.compareAndSet(false, true)) return
         while (true) {
