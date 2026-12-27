@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.69-release.apk`, 89,747,859 bytes,
-SHA-256 `5bb7c196236bcd5062e4e1a2646447d482027769f813f1a50b01e56485bfbe6e`
-(versionCode 70 / versionName 1.0.69); prior artifacts including
-`bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-v1.0.70-release.apk`, 89,747,739 bytes,
+SHA-256 `323e57256b4e0b1ed57b14e64bc2c0e9e719066acfcb61abc3049382992b1c47`
+(versionCode 71 / versionName 1.0.70); prior artifacts including
+`bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
@@ -113,6 +113,28 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.70 data-path performance and accounting optimization:
+- `Tun2Socks` now reuses a lock-guarded packet assembly buffer for TCP
+  packets written to the TUN device instead of allocating a new byte array for
+  every download packet/ACK/retransmit. IP and TCP checksum fields are cleared
+  before recomputation and every header, option and payload byte is rewritten
+  for the exact packet length; UDP/ICMP behavior and real TUN interface byte
+  accounting are unchanged.
+- Each TCP session now uses two threads instead of three: the connect thread
+  opens the stream and continues as the receive pump, spawning only the upload
+  pump. Close, reset, FIN, retransmit and teardown handling are preserved.
+- `UsageRepository.addTraffic()` now accumulates TUN upload/download byte counts
+  in lock-free atomic counters on the per-packet path; pending bytes are folded
+  into monthly totals under the lock by `load`/`ensureCurrentMonth`/`publish`/
+  `flush`, with month rollover enforced before draining and the existing 5 s
+  ticker/teardown persistence kept. Real interface byte accounting and monthly
+  reset behavior are preserved.
+- All VPN protocols (VLESS, VMess, Trojan, SSH, standard SlowDNS and HC
+  RX/VX/FT), native cores, server configurations, ports, profiles, credentials,
+  UI, package name and signing identity are unchanged. Build, lint and
+  ABI/signing verification passed; real-device speed benchmarking was not
+  performed on the build host, so no speed figures are claimed.
 
 v1.0.69 update announcement popup reliability fix:
 - Fixed the v1.0.68 announcement popup not appearing. Detection now runs in

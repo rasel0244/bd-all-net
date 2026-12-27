@@ -67,6 +67,10 @@ class Tun2Socks(
     private val tunIn = FileInputStream(tun.fileDescriptor)
     private val tunOut = FileOutputStream(tun.fileDescriptor)
     private val writeLock = Any()
+    // Reused packet assembly buffer for the hot TCP download path. All
+    // access happens while holding writeLock, so every packet is fully built
+    // and written to the TUN device before the next one can touch it.
+    private var txBuffer = ByteArray(maxOf(mtu + 128, 2048))
 
     private val running = AtomicBoolean(false)
     private val sessions = ConcurrentHashMap<TcpKey, TcpSession>()
@@ -424,41 +428,64 @@ class Tun2Socks(
         val optLen = options?.size ?: 0
         val tcpHdrLen = 20 + optLen
         val len = 20 + tcpHdrLen + payload.size
-        val p = ByteArray(len)
-        p[0] = 0x45
-        p[2] = ((len shr 8) and 0xFF).toByte()
-        p[3] = (len and 0xFF).toByte()
-        val id = ipId.getAndIncrement() and 0xFFFF
-        p[4] = ((id shr 8) and 0xFF).toByte()
-        p[5] = (id and 0xFF).toByte()
-        p[6] = 0x40
-        p[8] = 64
-        p[9] = PROTO_TCP.toByte()
-        srcIp.copyInto(p, 12)
-        dstIp.copyInto(p, 16)
-        val ipSum = ipChecksum(p, 20)
-        p[10] = ((ipSum shr 8) and 0xFF).toByte()
-        p[11] = (ipSum and 0xFF).toByte()
+        try {
+            synchronized(writeLock) {
+                var p = txBuffer
+                if (len > p.size) {
+                    p = ByteArray(len)
+                    txBuffer = p
+                }
+                p[0] = 0x45
+                p[1] = 0
+                p[2] = ((len shr 8) and 0xFF).toByte()
+                p[3] = (len and 0xFF).toByte()
+                val id = ipId.getAndIncrement() and 0xFFFF
+                p[4] = ((id shr 8) and 0xFF).toByte()
+                p[5] = (id and 0xFF).toByte()
+                p[6] = 0x40
+                p[7] = 0
+                p[8] = 64
+                p[9] = PROTO_TCP.toByte()
+                srcIp.copyInto(p, 12)
+                dstIp.copyInto(p, 16)
+                // Reused buffer: clear both checksum fields before computing
+                // them so stale bytes from the previous packet are not summed.
+                p[10] = 0
+                p[11] = 0
+                val ipSum = ipChecksum(p, 20)
+                p[10] = ((ipSum shr 8) and 0xFF).toByte()
+                p[11] = (ipSum and 0xFF).toByte()
 
-        p[20] = ((srcPort shr 8) and 0xFF).toByte()
-        p[21] = (srcPort and 0xFF).toByte()
-        p[22] = ((dstPort shr 8) and 0xFF).toByte()
-        p[23] = (dstPort and 0xFF).toByte()
-        putU32(p, 24, seq)
-        putU32(p, 28, ack)
-        p[32] = ((tcpHdrLen / 4) shl 4).toByte()
-        p[33] = flags.toByte()
-        val win = window.coerceIn(0, 65535)
-        p[34] = ((win shr 8) and 0xFF).toByte()
-        p[35] = (win and 0xFF).toByte()
-        if (options != null) options.copyInto(p, 40)
-        if (payload.isNotEmpty()) payload.copyInto(p, 40 + optLen)
+                p[20] = ((srcPort shr 8) and 0xFF).toByte()
+                p[21] = (srcPort and 0xFF).toByte()
+                p[22] = ((dstPort shr 8) and 0xFF).toByte()
+                p[23] = (dstPort and 0xFF).toByte()
+                putU32(p, 24, seq)
+                putU32(p, 28, ack)
+                p[32] = ((tcpHdrLen / 4) shl 4).toByte()
+                p[33] = flags.toByte()
+                val win = window.coerceIn(0, 65535)
+                p[34] = ((win shr 8) and 0xFF).toByte()
+                p[35] = (win and 0xFF).toByte()
+                p[38] = 0
+                p[39] = 0
+                p[36] = 0
+                p[37] = 0
+                if (options != null) options.copyInto(p, 40)
+                if (payload.isNotEmpty()) payload.copyInto(p, 40 + optLen)
 
-        val sum = tcpChecksum(p, 20, tcpHdrLen + payload.size)
-        p[36] = ((sum shr 8) and 0xFF).toByte()
-        p[37] = (sum and 0xFF).toByte()
+                val sum = tcpChecksum(p, 20, tcpHdrLen + payload.size)
+                p[36] = ((sum shr 8) and 0xFF).toByte()
+                p[37] = (sum and 0xFF).toByte()
 
-        writeToTun(p)
+                tunOut.write(p, 0, len)
+            }
+            // Actual TUN interface counter: every byte successfully written to
+            // the TUN device is download traffic, exactly once at this boundary.
+            onDownload(len.toLong())
+        } catch (_: Throwable) {
+            // tun closed
+        }
     }
 
     private fun writeToTun(packet: ByteArray) {
@@ -559,7 +586,10 @@ class Tun2Socks(
                 log("TCP SYN with payload ignored")
             }
             val host = ipString(dstIp)
-            spawn("tcp-connect-$host-$dstPort") {
+            // The connect thread becomes the receive pump once the stream is
+            // open, so each TCP session uses two long-lived threads instead of
+            // three (one fewer thread creation and context switch per flow).
+            spawn("tcp-rx-$host-$dstPort") {
                 try {
                     val duplex = openStream(host, dstPort)
                     if (closed || !running.get()) {
@@ -577,21 +607,6 @@ class Tun2Socks(
 
         private fun startPumps(duplex: Duplex) {
             if (!pumpsStarted.compareAndSet(false, true)) return
-
-            spawn("tcp-rx") {
-                val buffer = ByteArray(32768)
-                try {
-                    while (running.get() && !closed) {
-                        val n = duplex.input.read(buffer)
-                        if (n < 0) break
-                        if (n == 0) continue
-                        sendData(buffer, n)
-                    }
-                } catch (_: Throwable) {
-                    // remote closed or tunnel stopped
-                }
-                if (running.get() && !closed) sendFin()
-            }
 
             spawn("tcp-tx") {
                 // Coalesce immediately queued client segments into one write.
@@ -662,6 +677,21 @@ class Tun2Socks(
                     if (running.get() && !closed) reset()
                 }
             }
+
+            // Receive pump runs on the connecting thread (this session now has
+            // exactly one rx/connect thread and one tx thread).
+            val buffer = ByteArray(32768)
+            try {
+                while (running.get() && !closed) {
+                    val n = duplex.input.read(buffer)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    sendData(buffer, n)
+                }
+            } catch (_: Throwable) {
+                // remote closed or tunnel stopped
+            }
+            if (running.get() && !closed) sendFin()
         }
 
         private fun sampleRtt(ms: Long) {

@@ -25,7 +25,6 @@ object UsageRepository {
     private const val KEY_MONTH = "month_key"
     private const val KEY_DOWN = "month_down"
     private const val KEY_UP = "month_up"
-    private const val ROLLOVER_CHECK_INTERVAL_MS = 1_000L
 
     private val lock = Any()
 
@@ -35,9 +34,14 @@ object UsageRepository {
 
     private var loaded = false
     private var dirty = false
-    private var lastMonthCheckAt = 0L
     private var currentDown = 0L
     private var currentUp = 0L
+    // TUN traffic callbacks run per packet from several threads. They only
+    // bump these lock-free counters; totals are folded in under [lock] when
+    // the ticker publishes/flushes or the UI reads usage, so packet handling
+    // never contends on the usage lock or reads the clock per packet.
+    private val pendingDown = java.util.concurrent.atomic.AtomicLong(0L)
+    private val pendingUp = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val _monthlyDown = MutableStateFlow(0L)
     val monthlyDown: StateFlow<Long> = _monthlyDown
@@ -53,6 +57,7 @@ object UsageRepository {
         synchronized(lock) {
             ensureLoadedLocked()
             rolloverIfNeededLocked(System.currentTimeMillis())
+            drainPendingLocked()
         }
     }
 
@@ -61,29 +66,29 @@ object UsageRepository {
         synchronized(lock) {
             ensureLoadedLocked()
             rolloverIfNeededLocked(now)
+            drainPendingLocked()
         }
     }
 
     /**
-     * Add real TUN traffic to the current month's totals. Values are persisted
-     * in memory immediately and written to disk by [flush] (called once per
-     * second while connected and at connection teardown).
+     * Add real TUN traffic to the current month's totals. The byte counts are
+     * accumulated lock-free on the packet path and folded into the in-memory
+     * totals by the ticker ([publish]/[flush]) or the next usage read.
      */
     fun addTraffic(downloadBytes: Long, uploadBytes: Long) {
-        if (downloadBytes <= 0L && uploadBytes <= 0L) return
-        synchronized(lock) {
-            ensureLoadedLocked()
-            val now = System.currentTimeMillis()
-            if (now - lastMonthCheckAt >= ROLLOVER_CHECK_INTERVAL_MS) {
-                rolloverIfNeededLocked(now)
-                lastMonthCheckAt = now
-            }
-            if (downloadBytes > 0L) {
-                currentDown += downloadBytes
-            }
-            if (uploadBytes > 0L) {
-                currentUp += uploadBytes
-            }
+        if (downloadBytes > 0L) pendingDown.addAndGet(downloadBytes)
+        if (uploadBytes > 0L) pendingUp.addAndGet(uploadBytes)
+    }
+
+    private fun drainPendingLocked() {
+        val down = pendingDown.getAndSet(0L)
+        val up = pendingUp.getAndSet(0L)
+        if (down > 0L) {
+            currentDown += down
+            dirty = true
+        }
+        if (up > 0L) {
+            currentUp += up
             dirty = true
         }
     }
@@ -96,6 +101,11 @@ object UsageRepository {
     fun publish() {
         synchronized(lock) {
             ensureLoadedLocked()
+            // addTraffic no longer checks the month per packet, so enforce the
+            // boundary here as well: callers that publish/flush across midnight
+            // must not fold new-month bytes into the old month's totals.
+            rolloverIfNeededLocked(System.currentTimeMillis())
+            drainPendingLocked()
             _monthlyDown.value = currentDown
             _monthlyUp.value = currentUp
         }
@@ -105,6 +115,8 @@ object UsageRepository {
     fun flush() {
         synchronized(lock) {
             ensureLoadedLocked()
+            rolloverIfNeededLocked(System.currentTimeMillis())
+            drainPendingLocked()
             if (dirty) {
                 persistLocked()
                 dirty = false
@@ -145,7 +157,6 @@ object UsageRepository {
         _monthlyDown.value = currentDown
         _monthlyUp.value = currentUp
         _monthKey.value = currentKey
-        lastMonthCheckAt = now
         loaded = true
     }
 
