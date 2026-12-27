@@ -94,17 +94,30 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.60-release.apk`, 68,978,167 bytes,
-SHA-256 `fbd236ccfc692e1abfc41ed4c3c6173e9fefabf1b42813f3132f7c592d3bef55`
-(versionCode 61 / versionName 1.0.60); prior artifacts including
-`bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
-`bd-all-net-v1.0.57-release.apk`, `bd-all-net-v1.0.56-release.apk`,
-`bd-all-net-v1.0.55-release.apk`, `bd-all-net-v1.0.53-release.apk` and older
-are kept.
+`bd-all-net-v1.0.61-release.apk`, 68,978,811 bytes,
+SHA-256 `68b19d5a44fc58a1b62f49b3fce53ffb38f2eb2164621867320f2701e8f28728`
+(versionCode 62 / versionName 1.0.61); prior artifacts including
+`bd-all-net-v1.0.60-release.apk`, `bd-all-net-v1.0.59-release.apk`,
+`bd-all-net-v1.0.58-release.apk`, `bd-all-net-v1.0.57-release.apk`,
+`bd-all-net-v1.0.56-release.apk`, `bd-all-net-v1.0.55-release.apk`,
+`bd-all-net-v1.0.53-release.apk` and older are kept.
 
 Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is arm64-v8a only (matching the shipped cores).
+
+v1.0.61 connection success popup:
+- Replaced the old center "Enjoy 😎" dialog with a clean rounded bottom-center
+  popup showing only `✅ Successfully Connected` in the existing BD All Net
+  white/teal/green theme; no Ping, server details, OK button or extra text.
+- Slides smoothly upward from the bottom of the screen (`AnimatedVisibility`
+  with `slideInVertically` + fade), holds fully visible for exactly 2 seconds,
+  then slides downward and disappears. Shown once when the VPN phase reaches
+  CONNECTED, only after connection is fully established.
+- Only `AppRoot.kt` changed; VPN protocols, connection logic, all other UI,
+  fields and data preserved. Build PASS, lintRelease 0 errors. Device visual
+  check NOT TESTED / BLOCKED from Termux (no adb/device transport).
+- Backup before edit: `bd-all-net-backups/v1061-connected-popup-20261227T023036Z/`.
 
 v1.0.60 Add/Edit Server dialog input fixes:
 - Only Add/Edit Server dialog input fields changed in app code

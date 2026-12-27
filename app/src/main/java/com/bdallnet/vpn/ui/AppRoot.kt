@@ -8,23 +8,20 @@ import android.net.Uri
 import android.net.VpnService
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -82,6 +79,7 @@ fun AppRoot(
     val phase by VpnStatus.phase.collectAsState()
     var previousPhase by remember { mutableStateOf(phase) }
     var showConnectedPopup by remember { mutableStateOf(false) }
+    var connectedPopupMounted by remember { mutableStateOf(false) }
     LaunchedEffect(phase) {
         if (phase == VpnPhase.CONNECTED && previousPhase != VpnPhase.CONNECTED) {
             showConnectedPopup = true
@@ -92,8 +90,13 @@ fun AppRoot(
     }
     LaunchedEffect(showConnectedPopup) {
         if (showConnectedPopup) {
-            delay(2000)
+            connectedPopupMounted = true
+            // Hold fully visible for exactly 2 seconds, then let the slide-out finish.
+            delay(CONNECTED_POPUP_VISIBLE_MS + CONNECTED_POPUP_ANIM_MS.toLong())
             showConnectedPopup = false
+        } else if (connectedPopupMounted) {
+            delay(CONNECTED_POPUP_ANIM_MS.toLong())
+            connectedPopupMounted = false
         }
     }
     val context = LocalContext.current
@@ -327,48 +330,50 @@ fun AppRoot(
         }
     }
 
-    Scaffold(
-        containerColor = BdColors.Page,
-        bottomBar = {
-            BdBottomBar(selected = tab) { selected ->
-                if (selected == 3) {
-                    openTelegramChannel(context)
-                } else {
-                    tab = selected
+    Box(Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = BdColors.Page,
+            bottomBar = {
+                BdBottomBar(selected = tab) { selected ->
+                    if (selected == 3) {
+                        openTelegramChannel(context)
+                    } else {
+                        tab = selected
+                    }
+                }
+            }
+        ) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                when (tab) {
+                    0 -> HomeScreen(
+                        active = active,
+                        phase = phase,
+                        onToggle = { toggle() },
+                        onOpenSettings = { settingsOpen = true },
+                        onOpenServers = { tab = 1 }
+                    )
+                    1 -> ServersScreen(
+                        profiles = profiles,
+                        activeId = active?.id,
+                        onSelect = { profile -> ProfileRepository.setActive(profile.id) },
+                        importing = importing,
+                        exporting = exporting,
+                        importNotice = importNotice,
+                        onDismissImportNotice = { importNotice = null },
+                        onImportUri = { uri -> routeImportUri(uri) },
+                        onImportText = { text -> importText(text) },
+                        onExportUri = { uri, password, mode, hardwareId, originalFileName ->
+                            exportBackup(uri, password, mode, hardwareId, originalFileName)
+                        }
+                    )
+                    else -> LogsScreen()
                 }
             }
         }
-    ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
-            when (tab) {
-                0 -> HomeScreen(
-                    active = active,
-                    phase = phase,
-                    onToggle = { toggle() },
-                    onOpenSettings = { settingsOpen = true },
-                    onOpenServers = { tab = 1 }
-                )
-                1 -> ServersScreen(
-                    profiles = profiles,
-                    activeId = active?.id,
-                    onSelect = { profile -> ProfileRepository.setActive(profile.id) },
-                    importing = importing,
-                    exporting = exporting,
-                    importNotice = importNotice,
-                    onDismissImportNotice = { importNotice = null },
-                    onImportUri = { uri -> routeImportUri(uri) },
-                    onImportText = { text -> importText(text) },
-                    onExportUri = { uri, password, mode, hardwareId, originalFileName ->
-                        exportBackup(uri, password, mode, hardwareId, originalFileName)
-                    }
-                )
-                else -> LogsScreen()
-            }
-        }
-    }
 
-    if (showConnectedPopup) {
-        ConnectedEnjoyPopup()
+        if (connectedPopupMounted) {
+            ConnectedSuccessPopup(visible = showConnectedPopup)
+        }
     }
 
     if (settingsOpen) {
@@ -388,72 +393,52 @@ fun AppRoot(
     }
 }
 
+private const val CONNECTED_POPUP_VISIBLE_MS = 2000L
+private const val CONNECTED_POPUP_ANIM_MS = 280
+
 @Composable
-private fun ConnectedEnjoyPopup() {
-    Dialog(
-        onDismissRequest = {},
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            dismissOnBackPress = false,
-            dismissOnClickOutside = false
-        )
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.35f)),
-            contentAlignment = Alignment.Center
+private fun ConnectedSuccessPopup(visible: Boolean) {
+    Box(Modifier.fillMaxSize()) {
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically(
+                animationSpec = tween(
+                    durationMillis = CONNECTED_POPUP_ANIM_MS,
+                    easing = FastOutSlowInEasing
+                ),
+                initialOffsetY = { fullHeight -> fullHeight }
+            ) + fadeIn(animationSpec = tween(durationMillis = 180)),
+            exit = slideOutVertically(
+                animationSpec = tween(
+                    durationMillis = CONNECTED_POPUP_ANIM_MS,
+                    easing = FastOutLinearInEasing
+                ),
+                targetOffsetY = { fullHeight -> fullHeight }
+            ) + fadeOut(animationSpec = tween(durationMillis = 180)),
+            modifier = Modifier.fillMaxSize()
         ) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = Color.White,
+            Box(
                 modifier = Modifier
-                    .padding(horizontal = 36.dp)
-                    .widthIn(max = 300.dp)
-                    .fillMaxWidth()
+                    .fillMaxSize()
+                    .navigationBarsPadding()
+                    .padding(bottom = 96.dp),
+                contentAlignment = Alignment.BottomCenter
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.Center
+                Surface(
+                    shape = RoundedCornerShape(28.dp),
+                    color = Color.White,
+                    border = BorderStroke(1.dp, BdColors.TealChip),
+                    shadowElevation = 10.dp,
+                    tonalElevation = 0.dp
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(58.dp)
-                            .background(Color(0xFFD9F7EC), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(46.dp)
-                                .background(Color(0xFF16C79A), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(26.dp)
-                            )
-                        }
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "Enjoy 😎",
-                            color = BdColors.Ink,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.Center
-                        )
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            text = "You are now connected.",
-                            color = BdColors.InkSoft,
-                            fontSize = 13.sp,
-                            textAlign = TextAlign.Center
-                        )
-                    }
+                    Text(
+                        text = "✅ Successfully Connected",
+                        color = BdColors.TealDeep,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp)
+                    )
                 }
             }
         }
