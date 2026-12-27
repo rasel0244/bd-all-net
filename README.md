@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.66-release.apk`, 89,673,407 bytes,
-SHA-256 `16b3ebc5f3cc3ded292cc79c5be628c4023e8ccff4316d732aa6b269d2c2ee45`
-(versionCode 67 / versionName 1.0.66); prior artifacts including
-`bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-v1.0.67-release.apk`, 89,708,239 bytes,
+SHA-256 `31c79188cd69e0aa82a9aefc1a0f796de2288f1179f695993d27a31daa51c9f9`
+(versionCode 68 / versionName 1.0.67); prior artifacts including
+`bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
@@ -113,6 +113,38 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.67 SlowDNS HC AUTO — genuine benchmark-based stable mode selection:
+- New `SlowDnsBenchmark` measures each HC record mode (RX, VX, FT) with real
+  traffic through the temporary HC tunnel for the selected profile:
+  average download speed (real HTTP GET from speed.cloudflare.com), average
+  upload speed (real HTTP POST), latency and jitter (repeated real HTTP
+  requests) and loss (failed real tunnel HTTP operations / all attempts).
+- The fastest stable mode is chosen from those measured values (weighted
+  download/upload throughput with loss and latency penalties). No speed data
+  is estimated; a mode is eligible only when both real download and upload
+  transfers completed. If every mode fails to benchmark (for example the
+  test endpoint is blocked on a network), the existing real tunnel-probe
+  comparison is kept as fallback so working HC servers are never broken.
+- Selection is persisted per profile + resolver + underlying network
+  fingerprint (6 h TTL, revalidated with a real tunnel probe before reuse).
+  Switching to a different mode requires a sustained, meaningful improvement
+  (>=20% download gain, no upload/loss/latency/jitter regression) confirmed
+  by a second full benchmark evaluation at least 10 minutes later. A failed
+  active mode is replaced immediately. This prevents flapping and
+  unnecessary reconnects.
+- On a genuine underlying network change (Wi-Fi/mobile/DNS fingerprint
+  change), AUTO HC profiles re-evaluate modes after a 20 s handoff debounce
+  with a 90 s cooldown and coalesced reconnects; the new network fingerprint
+  invalidates the previous saved benchmark.
+- All VPN protocols, native cores, servers, configs, credentials, UI and
+  user data are unchanged. Native libraries arm64-v8a + armeabi-v7a are
+  byte-identical to v1.0.66. Live RX/VX/FT compatibility was verified
+  against 51.79.140.12:53 on 2026-12-27 (all 200 OK, 0 failed operations);
+  measured aggregate means — RX 133.2 KB/s down / 12.5 KB/s up, FT
+  126.6 / 11.0, VX 112.4 / 10.4, idle ~139–149 ms, jitter ~50 ms, loss 0%.
+  On-device Android runtime measurement remains NOT TESTED (no adb/device
+  transport from Termux).
 
 v1.0.66 performance pass — DNS failover/data-path corrections (all protocols):
 - `DnsForwarder` (used by VLESS/VMess/Trojan/SSH/SlowDNS inside the VPN):

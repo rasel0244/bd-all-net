@@ -714,8 +714,30 @@ object SlowDnsProbe {
         val failures = mutableListOf<String>()
         val candidates = autoTypeCandidates(context, profile)
         if (profile.hcMode) {
-            // Compare the named HC modes (FT/RX/VX) with real tunnel probes
-            // and select the fastest working one for this resolver/network.
+            // Compare the named HC modes (FT/RX/VX) with a genuine end-to-end
+            // throughput/latency/jitter/loss benchmark and select the fastest
+            // stable one for this resolver/network. Selection is persisted per
+            // network fingerprint with hysteresis (two meaningful wins needed
+            // to switch). If the benchmark endpoint is unavailable, fall back
+            // to the real tunnel-probe comparison below so working HC servers
+            // are never broken.
+            val bench = SlowDnsBenchmark.selectAutoMode(
+                context,
+                profile,
+                resolver,
+                HC_FAST_COMPARE_TYPES,
+                signal
+            ) { candidate ->
+                probeHcType(context, profile, resolver, candidate, signal)
+            }
+            if (bench != null) {
+                return TypeSelection(
+                    bench.type,
+                    bench.latencyMs,
+                    bench.detail,
+                    failures + bench.failures
+                )
+            }
             val measured = mutableListOf<TypeSelection>()
             val compared = LinkedHashSet<DnsType>()
             for (candidate in HC_FAST_COMPARE_TYPES) {
@@ -1130,6 +1152,9 @@ object SlowDnsProbe {
                 .onFailure { LogStore.warn("SlowDNS network listener error: ${it.message}") }
         }
     }
+
+    /** Current non-VPN network fingerprint, used to scope persisted HC benchmark results. */
+    internal fun currentNetworkFingerprint(context: Context): String = networkFingerprint(context)
 
     private fun networkFingerprint(context: Context): String {
         return try {
@@ -1611,7 +1636,7 @@ object SlowDnsProbe {
      * Real HC tunnel check for one record type with the measured 10 s budget
      * and one retry on failure. Retries are skipped when the caller cancelled.
      */
-    private fun probeHcType(
+    internal fun probeHcType(
         context: Context,
         profile: Profile,
         resolver: String,
