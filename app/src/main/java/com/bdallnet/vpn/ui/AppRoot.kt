@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.bdallnet.vpn.BuildConfig
 import com.bdallnet.vpn.data.BackupException
 import com.bdallnet.vpn.data.BackupManager
 import com.bdallnet.vpn.data.BackupSecurityMode
@@ -65,6 +66,7 @@ import com.bdallnet.vpn.data.VdnsImportOutcome
 import com.bdallnet.vpn.data.VdnsImporter
 import com.bdallnet.vpn.model.Profile
 import com.bdallnet.vpn.ui.theme.BdColors
+import com.bdallnet.vpn.update.UpdateManager
 import com.bdallnet.vpn.util.HardwareId
 import com.bdallnet.vpn.vpn.BdVpnService
 import com.bdallnet.vpn.vpn.VpnPhase
@@ -83,6 +85,7 @@ fun AppRoot(
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    var updateAnnouncement by remember { mutableStateOf<UpdateManager.UpdateInfo?>(null) }
     val profiles by ProfileRepository.profiles.collectAsState()
     val activeId by ProfileRepository.activeId.collectAsState()
     val phase by VpnStatus.phase.collectAsState()
@@ -110,6 +113,21 @@ fun AppRoot(
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // Announce a newly published GitHub Release APK once per version code.
+    // The manifest is served from releases/latest, so drafts/failed/unpublished
+    // releases are never announced.
+    LaunchedEffect(Unit) {
+        UpdateManager.fetchLatestPublishedUpdate { result ->
+            val info = result.getOrNull()
+            if (info != null &&
+                info.versionCode > BuildConfig.VERSION_CODE &&
+                !UpdateManager.isUpdateVersionHandled(context, info.versionCode)
+            ) {
+                UpdateManager.markUpdateVersionHandled(context, info.versionCode)
+                updateAnnouncement = info
+            }
+        }
+    }
     var importing by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var importNotice by remember { mutableStateOf<ImportNotice?>(null) }
@@ -389,6 +407,14 @@ fun AppRoot(
         SettingsDialog(onClose = { settingsOpen = false })
     }
 
+    val announcement = updateAnnouncement
+    if (announcement != null) {
+        UpdateAvailablePopup(
+            info = announcement,
+            onDismiss = { updateAnnouncement = null }
+        )
+    }
+
     val backupImport = pendingBackupImportUri
     if (backupImport != null) {
         BackupImportDialog(
@@ -495,7 +521,7 @@ private const val TELEGRAM_PACKAGE = "org.telegram.messenger"
  * Opens the official BD All Net Telegram channel directly in the Android
  * Telegram app when installed, otherwise falls back to the default browser.
  */
-private fun openTelegramChannel(context: Context) {
+internal fun openTelegramChannel(context: Context) {
     val uri = Uri.parse(TELEGRAM_URL)
     val telegramIntent = Intent(Intent.ACTION_VIEW, uri).apply {
         setPackage(TELEGRAM_PACKAGE)

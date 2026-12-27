@@ -41,11 +41,97 @@ object UpdateManager {
 
     private const val MAX_MANIFEST_BYTES = 64 * 1024
     private const val MAX_APK_BYTES = 200L * 1024 * 1024
+    private const val POPUP_PREFS = "bdallnet_update_popup"
+    private const val KEY_HANDLED_VERSIONS = "handled_version_codes"
     private val sha256Regex = Regex("^[0-9a-f]{64}$")
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun onMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
+    }
+
+    /**
+     * Fetch the manifest of the latest successfully published GitHub Release.
+     * The manifest URL is `releases/latest/download/latest.json`, which GitHub
+     * only serves from a published, non-draft, non-prerelease release whose
+     * assets finished uploading. Draft, failed or unpublished releases are
+     * therefore never returned here. The callback runs on the main thread.
+     */
+    fun fetchLatestPublishedUpdate(onResult: (Result<UpdateInfo>) -> Unit) {
+        Thread({
+            val result = runCatching {
+                val manifestUrl = BuildConfig.UPDATE_MANIFEST_URL.trim()
+                if (manifestUrl.isBlank()) {
+                    throw IOException("No update channel is configured in this build.")
+                }
+                fetchManifest(manifestUrl)
+            }
+            if (result.isFailure) {
+                val message = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                    ?: result.exceptionOrNull()?.javaClass?.simpleName
+                    ?: "Update check failed"
+                LogStore.warn("Published update check failed: $message")
+            }
+            onMain { onResult(result) }
+        }, "bd-update-announce").apply { isDaemon = true }.start()
+    }
+
+    /** True once the update announcement for [versionCode] was shown. */
+    fun isUpdateVersionHandled(context: Context, versionCode: Int): Boolean {
+        val handled = context.applicationContext
+            .getSharedPreferences(POPUP_PREFS, Context.MODE_PRIVATE)
+            .getStringSet(KEY_HANDLED_VERSIONS, emptySet())
+            ?: emptySet()
+        return handled.contains(versionCode.toString())
+    }
+
+    /**
+     * Remember that this version's announcement was shown/dismissed so it is
+     * displayed only once; a later published version has a new code and can
+     * still be announced.
+     */
+    fun markUpdateVersionHandled(context: Context, versionCode: Int) {
+        val prefs = context.applicationContext
+            .getSharedPreferences(POPUP_PREFS, Context.MODE_PRIVATE)
+        val handled = (prefs.getStringSet(KEY_HANDLED_VERSIONS, emptySet()) ?: emptySet())
+            .toMutableSet()
+        if (handled.add(versionCode.toString())) {
+            prefs.edit().putStringSet(KEY_HANDLED_VERSIONS, handled).apply()
+        }
+    }
+
+    /**
+     * Resolve the newest published release manifest again and open its APK
+     * download URL in the browser/download handler. If the manifest refresh
+     * fails, [fallbackUrl] (already validated from the same manifest) is used.
+     */
+    fun openLatestPublishedApk(
+        context: Context,
+        fallbackUrl: String,
+        onResult: (Boolean) -> Unit
+    ) {
+        val appContext = context.applicationContext
+        Thread({
+            val manifestUrl = BuildConfig.UPDATE_MANIFEST_URL.trim()
+            val latestUrl = if (manifestUrl.isNotBlank()) {
+                runCatching { fetchManifest(manifestUrl).apkUrl }.getOrNull()
+            } else {
+                null
+            }
+            val target = latestUrl?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                ?: fallbackUrl
+            val opened = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                appContext.startActivity(intent)
+                true
+            }.getOrElse { t ->
+                LogStore.warn("Could not open update download link: ${t.message}")
+                false
+            }
+            onMain { onResult(opened) }
+        }, "bd-update-open").apply { isDaemon = true }.start()
     }
 
     /**

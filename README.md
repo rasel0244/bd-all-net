@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.67-release.apk`, 89,708,239 bytes,
-SHA-256 `31c79188cd69e0aa82a9aefc1a0f796de2288f1179f695993d27a31daa51c9f9`
-(versionCode 68 / versionName 1.0.67); prior artifacts including
-`bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-v1.0.68-release.apk`, 89,740,947 bytes,
+SHA-256 `d234346a99d8fab8274511ed6154969db88046f9cfbf887b34e6f59be027721b`
+(versionCode 69 / versionName 1.0.68); prior artifacts including
+`bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
@@ -113,6 +113,29 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.68 professional GitHub Release update announcement popup:
+- On app start (after the Telegram join onboarding), the app checks the
+  published latest manifest at `releases/latest/download/latest.json`. Only a
+  successfully published, non-draft, non-prerelease GitHub Release manifest is
+  served there, so failed/draft/unpublished releases never trigger the popup.
+- When the published `versionCode` is newer than the installed app, a Teal/
+  White themed dialog appears with the title “🚀 New Update Available!”,
+  the latest version/build, short release notes from the manifest, and two
+  actions: **Join Channel** (existing official Telegram channel) and
+  **Update App** (opens the latest published GitHub Release APK download).
+  Update App refreshes the manifest first, so it always targets the newest
+  published release APK; if that refresh fails it falls back to the validated
+  APK URL from the popup’s manifest.
+- Each versionCode is remembered in app-private SharedPreferences once its
+  popup is shown/dismissed, so a version is announced only once; a later
+  published versionCode is announced again. Closing/back/outside tap also
+  dismisses the popup.
+- Existing UI, VPN protocols, native cores, server profiles, credentials,
+  user data and the Settings “Check for Updates” download/verify/install
+  pipeline are unchanged. Native libraries arm64-v8a + armeabi-v7a remain
+  byte-identical to v1.0.67. On-device runtime UI verification remains
+  NOT TESTED (no adb/device transport from Termux).
 
 v1.0.67 SlowDNS HC AUTO — genuine benchmark-based stable mode selection:
 - New `SlowDnsBenchmark` measures each HC record mode (RX, VX, FT) with real
