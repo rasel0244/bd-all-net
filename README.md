@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.65-release.apk`, 89,672,947 bytes,
-SHA-256 `14794b978583ad342b3e836db7d15c8f066975088b8f0aad6419bfffe950bc5b`
-(versionCode 66 / versionName 1.0.65); prior artifacts including
-`bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-v1.0.66-release.apk`, 89,673,407 bytes,
+SHA-256 `16b3ebc5f3cc3ded292cc79c5be628c4023e8ccff4316d732aa6b269d2c2ee45`
+(versionCode 67 / versionName 1.0.66); prior artifacts including
+`bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
@@ -113,6 +113,41 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.66 performance pass — DNS failover/data-path corrections (all protocols):
+- `DnsForwarder` (used by VLESS/VMess/Trojan/SSH/SlowDNS inside the VPN):
+  fixed the RCODE extraction in `resolve()` (it read QDCOUNT's low nibble
+  instead of the low 4 bits of the flags byte), so SERVFAIL/REFUSED replies
+  now actually trigger failover to the next resolver instead of being
+  returned/cached as if the resolver worked. SERVFAIL/REFUSED and failed
+  resolver TCP connects now enter the existing 30 s cooldown, avoiding
+  repeated full-timeout stalls on dead resolvers. New resolver connections
+  are bounded by the per-candidate query budget (instead of the connector's
+  15 s default) and the DNS-over-TCP query wait is capped by the remaining
+  query deadline, so one blocked resolver cannot hold a DNS worker far past
+  the lookup budget. The DNS-over-TCP length prefix and query are written in
+  one buffered write instead of three per query. Cache/TTL semantics, the
+  fallback list, resolver/type selection and all protocol configs are
+  unchanged.
+- `SlowDnsProbe` manual HC record types (RX/FT/VX/TXT/NULL): manual selection
+  now uses the same measured 10 s + one-retry HC tunnel probe budget as HC
+  AUTO instead of the old single 6.5 s attempt, matching the v1.0.48 live
+  measurements (healthy HC starts up to 7.8 s on the degraded mobile path).
+  Standard dnstt probing, resolver selection and AUTO comparison are
+  unchanged.
+- SlowDNS RX / VX / FT / HC data path, KCP windows, poll limit, MTU and Xray
+  mux/tcpFastOpen were re-reviewed against the v1.0.48/v1.0.49 real-server
+  measurements (no consistent gain from KCP/poll/MTU/mux/tcpFastOpen changes,
+  degraded-link differences within noise); no native core, protocol mapping,
+  server/port/credential, UI or profile data was changed. Native cores stay
+  byte-identical to v1.0.65.
+- Verification: `compileReleaseKotlin` PASS; full release build + signer +
+  badging + on-device checks recorded in the release evidence. Real
+  on-device Android 9–17 install/runtime and field throughput measurements
+  remain NOT TESTED / BLOCKED from Termux (no adb/device transport); no speed
+  or ping numbers are claimed. Backup before edit:
+  `bd-all-net-backups/v1066-performance-20261227-20261227T110628Z/`; rollback
+  to the previous published release `v1.0.65` if any field issue is reported.
 
 v1.0.65 connectivity stability completion (all protocols):
 - Connectivity checks (`ConnectivityChecker`) keep Google generate_204

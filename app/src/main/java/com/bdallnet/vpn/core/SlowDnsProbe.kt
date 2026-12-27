@@ -670,7 +670,16 @@ object SlowDnsProbe {
             }
             else -> {
                 LogStore.info("DNSTT: using manual DNS type ${selected.label}")
-                val check = if (profile.protocol.usesXray) {
+                // Manual HC record types (FT/RX/VX/TXT/NULL) use the same
+                // measured 10 s + one-retry HC probe budget as AUTO. The old
+                // single 6.5 s attempt dropped healthy HC starts that took
+                // longer than 6.5 s on degraded mobile paths (measured up to
+                // 7.8 s on the live HC server), so selecting RX/VX/FT manually
+                // could fail even though the mode worked. Standard dnstt
+                // probing is unchanged.
+                val check = if (profile.hcMode) {
+                    probeHcType(context, profile, resolver, selected, signal)
+                } else if (profile.protocol.usesXray) {
                     testXrayTunnel(context, profile, resolver, LEGACY_TUNNEL_TIMEOUT_MS, selected, signal)
                 } else {
                     testTunnel(context, profile, resolver, LEGACY_TUNNEL_TIMEOUT_MS, selected, signal)

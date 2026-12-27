@@ -29,7 +29,7 @@ import kotlin.random.Random
  * SSH direct-tcpip channel); there is no direct/leaking resolver path.
  */
 internal class DnsForwarder(
-    private val opener: (String, Int) -> Duplex,
+    private val opener: (String, Int, Int) -> Duplex,
     private val log: (String) -> Unit,
     private val timeoutMs: Long
 ) {
@@ -46,8 +46,8 @@ internal class DnsForwarder(
 
     private class SentQuery(val upstreamId: Int, val future: CompletableFuture<ByteArray>)
 
-    private inner class ResolverConn(val server: String) {
-        val duplex: Duplex = opener(server, 53)
+    private inner class ResolverConn(val server: String, connectBudgetMs: Int) {
+        val duplex: Duplex = opener(server, 53, connectBudgetMs)
         private val outLock = Any()
         private val pending = ConcurrentHashMap<Int, Pending>()
         private val nextId = AtomicInteger(Random.nextInt(1, 0xFFFF))
@@ -88,11 +88,13 @@ internal class DnsForwarder(
                 return SentQuery(upstreamId, future)
             }
             try {
+                val framed = ByteArray(2 + upstream.size)
+                framed[0] = ((upstream.size shr 8) and 0xFF).toByte()
+                framed[1] = (upstream.size and 0xFF).toByte()
+                upstream.copyInto(framed, 2)
                 synchronized(outLock) {
                     val out = duplex.output
-                    out.write((upstream.size shr 8) and 0xFF)
-                    out.write(upstream.size and 0xFF)
-                    out.write(upstream)
+                    out.write(framed)
                     out.flush()
                 }
             } catch (t: Throwable) {
@@ -240,22 +242,44 @@ internal class DnsForwarder(
                 remaining
             }
             val conn = try {
-                connection(candidate)
+                // Bound a new resolver connection/handshake by the same
+                // per-candidate budget as the query, so one dead resolver
+                // cannot hold a DNS worker far past this query's deadline.
+                connection(candidate, budget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
             } catch (t: Throwable) {
                 lastError = t
+                // A resolver whose DNS-over-TCP connection cannot even be
+                // opened is deprioritised like a timeout instead of being
+                // retried first (and paying the full connect timeout) on
+                // every subsequent lookup during the cooldown window.
+                markFailure(candidate)
                 continue
             }
+            val remainingAfterConnect = deadline - System.currentTimeMillis()
+            if (remainingAfterConnect <= 0) {
+                lastError = IOException("DNS resolver $candidate connect exhausted the query deadline")
+                markFailure(candidate)
+                break
+            }
+            val queryBudget = minOf(budget, remainingAfterConnect)
             var sent: SentQuery? = null
             try {
                 val s = conn.send(query)
                 sent = s
-                val response = s.future.get(budget, TimeUnit.MILLISECONDS)
+                val response = s.future.get(queryBudget, TimeUnit.MILLISECONDS)
                 if (response.size >= 12) {
-                    val rcode = u16(response, 3) and 0x0F
+                    // RCODE is the low 4 bits of flags byte 3. Reading a
+                    // 16-bit word at offset 3 and masking 0x0F actually read
+                    // QDCOUNT's low nibble instead, so SERVFAIL/REFUSED
+                    // failover below never triggered.
+                    val rcode = response[3].toInt() and 0x0F
                     if ((rcode == 2 || rcode == 5) && hasMore) {
                         // SERVFAIL/REFUSED from this resolver: try the next one
-                        // instead of caching or returning a dead answer.
+                        // instead of caching or returning a dead answer, and
+                        // deprioritise it briefly so the next lookup does not
+                        // hit the same failure first.
                         lastError = IOException("DNS resolver $candidate returned RCODE $rcode")
+                        markFailure(candidate)
                         continue
                     }
                     failedUntil.remove(candidate)
@@ -291,11 +315,11 @@ internal class DnsForwarder(
         return servfail(query, parseQuestion(query)?.questionEnd ?: query.size)
     }
 
-    private fun connection(server: String): ResolverConn {
+    private fun connection(server: String, connectBudgetMs: Int): ResolverConn {
         connections[server]?.let { if (!it.isClosed()) return it }
         synchronized(connectionLock) {
             connections[server]?.let { if (!it.isClosed()) return it }
-            val created = ResolverConn(server)
+            val created = ResolverConn(server, connectBudgetMs)
             connections[server] = created
             created.start()
             return created

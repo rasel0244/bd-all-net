@@ -58,7 +58,7 @@ class Tun2Socks(
     private val mss = (mtu - 40).coerceIn(536, 1400)
     private val dnsForwarder: DnsForwarder by lazy {
         DnsForwarder(
-            opener = { host, port -> openStream(host, port) },
+            opener = { host, port, connectTimeoutMs -> openStream(host, port, connectTimeoutMs) },
             log = log,
             timeoutMs = dnsTimeoutMs
         )
@@ -133,8 +133,12 @@ class Tun2Socks(
         return t
     }
 
-    private fun openStream(host: String, port: Int): Duplex {
-        val raw = connector.openTcp(host, port)
+    private fun openStream(host: String, port: Int, connectTimeoutMs: Int = 0): Duplex {
+        val raw = if (connectTimeoutMs > 0) {
+            connector.openTcp(host, port, connectTimeoutMs)
+        } else {
+            connector.openTcp(host, port)
+        }
         lateinit var wrapper: Duplex
         wrapper = Duplex(raw.input, raw.output) {
             openStreams.remove(wrapper)
