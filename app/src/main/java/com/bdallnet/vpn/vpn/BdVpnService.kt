@@ -873,6 +873,7 @@ class BdVpnService : VpnService() {
         var lastUp = uploadBytes.get()
         var lastDown = downloadBytes.get()
         var lastAt = System.nanoTime()
+        var usageFlushTicks = 0
         try {
             while (!s.cancelled && VpnStatus.phase.value == VpnPhase.CONNECTED) {
                 Thread.sleep(1000)
@@ -887,7 +888,16 @@ class BdVpnService : VpnService() {
                 VpnStatus.totalUp.value = up
                 VpnStatus.totalDown.value = down
                 UsageRepository.ensureCurrentMonth()
-                UsageRepository.flush()
+                // Refresh the live monthly totals every second, but only commit
+                // to disk every 5 seconds: teardown/flush still persists the
+                // final bytes, and this removes 4 of every 5 synchronous writes.
+                usageFlushTicks++
+                if (usageFlushTicks >= 5) {
+                    usageFlushTicks = 0
+                    UsageRepository.flush()
+                } else {
+                    UsageRepository.publish()
+                }
                 lastUp = up
                 lastDown = down
                 lastAt = now

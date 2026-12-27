@@ -156,6 +156,10 @@ private class CancellableSocketFactory(
 ) : SocketFactory() {
     private fun create(): Socket {
         val socket = Socket()
+        // Low-latency small packets and dead-peer detection on mobile links;
+        // no protocol or server setting changes.
+        runCatching { socket.tcpNoDelay = true }
+        runCatching { socket.keepAlive = true }
         signal?.onCancel { runCatching { socket.close() } }
         return socket
     }
@@ -273,6 +277,7 @@ class DirectConnector : ProxyConnector {
         }
         try {
             socket.tcpNoDelay = true
+            socket.keepAlive = true
             socket.connect(InetSocketAddress(host, port), timeoutMs.coerceIn(500, 30_000))
             return Duplex(socket.getInputStream(), socket.getOutputStream()) {
                 sockets.remove(socket)

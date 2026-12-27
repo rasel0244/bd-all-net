@@ -149,6 +149,16 @@ internal class DnsForwarder(
     private val connections = ConcurrentHashMap<String, ResolverConn>()
     private val connectionLock = Any()
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    /**
+     * Resolvers that recently timed out or closed are deprioritised for a
+     * short window. Without this, every new lookup tries a dead primary
+     * resolver first and pays its full connect timeout again before falling
+     * back, adding seconds to every DNS lookup for the rest of the session.
+     * Cooled-down resolvers are still retried periodically and remain the
+     * last-resort candidates, so a cooldown can never cause a hard failure.
+     */
+    private val failedUntil = ConcurrentHashMap<String, Long>()
+    @Volatile private var lastWorking: String? = null
     private val pool = ThreadPoolExecutor(
         0,
         64,
@@ -199,10 +209,24 @@ internal class DnsForwarder(
         // well-known resolvers over the same tunnelled connection path so a
         // connected tunnel is not left without DNS (apps failing to resolve =
         // "connected but no internet").
-        val candidates = ArrayList<String>(4)
-        candidates += server
+        val candidates = ArrayList<String>(6)
+        val now = System.currentTimeMillis()
+        fun healthy(address: String): Boolean = (failedUntil[address] ?: 0L) <= now
+        // Healthy resolvers first: the requested resolver, then the last one
+        // that actually answered, then the remaining public fallbacks.
+        if (healthy(server)) candidates += server
+        lastWorking?.let { preferred ->
+            if (preferred != server && healthy(preferred) && preferred !in candidates) {
+                candidates += preferred
+            }
+        }
         for (alt in FALLBACK_RESOLVERS) {
-            if (alt != server) candidates += alt
+            if (alt !in candidates && healthy(alt)) candidates += alt
+        }
+        // Last-resort pass keeps every option reachable even while cooling down.
+        if (server !in candidates) candidates += server
+        for (alt in FALLBACK_RESOLVERS) {
+            if (alt !in candidates) candidates += alt
         }
         var lastError: Throwable? = null
         for ((index, candidate) in candidates.withIndex()) {
@@ -234,6 +258,8 @@ internal class DnsForwarder(
                         lastError = IOException("DNS resolver $candidate returned RCODE $rcode")
                         continue
                     }
+                    failedUntil.remove(candidate)
+                    lastWorking = candidate
                     storeCache(query, response)
                     return response
                 }
@@ -242,14 +268,19 @@ internal class DnsForwarder(
                 lastError = t
                 // A single slow query must not tear down a shared connection
                 // that other queries are still using. Only drop the connection
-                // when this was the sole in-flight query (it is probably stale).
-                if (conn.pendingCount() == 0) invalidate(candidate, conn)
+                // when this was the sole in-flight query (it is probably stale),
+                // and briefly prefer other resolvers afterwards.
+                if (conn.pendingCount() == 0) {
+                    invalidate(candidate, conn)
+                    markFailure(candidate)
+                }
             } catch (t: Throwable) {
                 lastError = when (t) {
                     is ExecutionException -> t.cause ?: t
                     else -> t
                 }
                 invalidate(candidate, conn)
+                markFailure(candidate)
             }
         }
         lastError?.let {
@@ -274,6 +305,10 @@ internal class DnsForwarder(
     private fun invalidate(server: String, conn: ResolverConn) {
         connections.remove(server, conn)
         conn.close()
+    }
+
+    private fun markFailure(server: String) {
+        failedUntil[server] = System.currentTimeMillis() + RESOLVER_FAILURE_COOLDOWN_MS
     }
 
     private fun storeCache(query: ByteArray, response: ByteArray) {
@@ -414,9 +449,12 @@ internal class DnsForwarder(
         connections.clear()
         snapshot.forEach { runCatching { it.close() } }
         cache.clear()
+        failedUntil.clear()
+        lastWorking = null
     }
 
     companion object {
+        private const val RESOLVER_FAILURE_COOLDOWN_MS = 30_000L
         private val FALLBACK_RESOLVERS = listOf("1.1.1.1", "9.9.9.9", "8.8.8.8")
 
         fun servfail(query: ByteArray, questionEnd: Int): ByteArray {

@@ -25,7 +25,7 @@ object UsageRepository {
     private const val KEY_MONTH = "month_key"
     private const val KEY_DOWN = "month_down"
     private const val KEY_UP = "month_up"
-    private const val ROLLOVER_CHECK_INTERVAL_MS = 500L
+    private const val ROLLOVER_CHECK_INTERVAL_MS = 1_000L
 
     private val lock = Any()
 
@@ -85,6 +85,19 @@ object UsageRepository {
                 currentUp += uploadBytes
             }
             dirty = true
+        }
+    }
+
+    /**
+     * Publish the latest live totals to the UI without a synchronous disk
+     * write. Called every second by the speed ticker; persistence stays on
+     * the slower [flush] cadence and at teardown.
+     */
+    fun publish() {
+        synchronized(lock) {
+            ensureLoadedLocked()
+            _monthlyDown.value = currentDown
+            _monthlyUp.value = currentUp
         }
     }
 

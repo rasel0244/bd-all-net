@@ -208,7 +208,6 @@ class Tun2Socks(
         if (payloadStart > total) return
         val payloadLen = total - payloadStart
 
-        val clientOpts = parseTcpOptions(p, ihl + 20, ihl + dataOffset)
         val key = TcpKey(ipInt(p, srcOff), srcPort, ipInt(p, dstOff), dstPort)
         val now = System.currentTimeMillis()
 
@@ -220,6 +219,10 @@ class Tun2Socks(
         val existing = sessions[key]
         if (flags and FLAG_SYN != 0) {
             if (existing == null) {
+                // TCP options only matter while creating the session; parsing
+                // them for every data packet would allocate per packet on the
+                // hot path for all protocols.
+                val clientOpts = parseTcpOptions(p, ihl + 20, ihl + dataOffset)
                 val srcIp = p.copyOfRange(srcOff, srcOff + 4)
                 val dstIp = p.copyOfRange(dstOff, dstOff + 4)
                 val session = TcpSession(key, srcIp, srcPort, dstIp, dstPort, seq, window, clientOpts)
@@ -454,12 +457,13 @@ class Tun2Socks(
         try {
             synchronized(writeLock) {
                 tunOut.write(packet)
-                // Actual TUN interface counter: every byte successfully
-                // written to the TUN device is download traffic, exactly once
-                // at this boundary (headers/retransmits included as real
-                // interface bytes; no payload/header double counting).
-                onDownload(packet.size.toLong())
             }
+            // Actual TUN interface counter: every byte successfully written to
+            // the TUN device is download traffic, exactly once at this boundary
+            // (headers/retransmits included as real interface bytes; no
+            // payload/header double counting). Kept outside the write lock so
+            // usage bookkeeping never stalls concurrent TUN writers.
+            onDownload(packet.size.toLong())
         } catch (_: Throwable) {
             // tun closed
         }
@@ -894,7 +898,10 @@ class Tun2Socks(
                         val entry = iterator.next()
                         val s = entry.value
                         val idle = now - s.lastActive.get()
-                        if (((s.closed || s.finished()) && now - s.closingAt > 3_000) || idle > 180_000) {
+                        // Keep idle app connections alive longer so long-lived
+                        // sockets (messaging, SSH, WebSocket) are not reset
+                        // after a short quiet period on a healthy tunnel.
+                        if (((s.closed || s.finished()) && now - s.closingAt > 3_000) || idle > 600_000) {
                             s.closeNow()
                             iterator.remove()
                         }

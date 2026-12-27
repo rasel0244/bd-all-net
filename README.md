@@ -98,19 +98,50 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.63-release.apk`, 89,671,307 bytes,
-SHA-256 `714702ef40060ddd6a9393af504493ccda032484dff44a77ce223f96700d61cc`
-(versionCode 64 / versionName 1.0.63); prior artifacts including
-`bd-all-net-v1.0.62-release.apk`, `bd-all-net-v1.0.61-release.apk`,
-`bd-all-net-v1.0.60-release.apk`, `bd-all-net-v1.0.59-release.apk`,
-`bd-all-net-v1.0.58-release.apk`, `bd-all-net-v1.0.57-release.apk`,
-`bd-all-net-v1.0.56-release.apk`, `bd-all-net-v1.0.55-release.apk`,
-`bd-all-net-v1.0.53-release.apk` and older are kept.
+`bd-all-net-v1.0.64-release.apk`, 89,672,391 bytes,
+SHA-256 `c1768377b184f7f97e45cc5bae9ca151be2c285d011968ad120a4ace7d68c7ba`
+(versionCode 65 / versionName 1.0.64); prior artifacts including
+`bd-all-net-v1.0.63-release.apk`, `bd-all-net-v1.0.62-release.apk`,
+`bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
+`bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
+`bd-all-net-v1.0.57-release.apk`, `bd-all-net-v1.0.56-release.apk`,
+`bd-all-net-v1.0.55-release.apk`, `bd-all-net-v1.0.53-release.apk` and older
+are kept.
 
 Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.64 network performance and stability optimizations (all protocols):
+- DNS data path (`DnsForwarder`, used by VLESS/VMess/Trojan/SSH/SlowDNS):
+  recently failed/timed-out DNS resolvers are now deprioritised for 30 s and
+  the last resolver that actually answered is preferred, so every lookup no
+  longer pays the full timeout of a blocked primary resolver before falling
+  back. Cooled-down resolvers are retried after the cooldown and remain
+  last-resort candidates, so a cooldown can never cause a hard DNS failure.
+  Cached answers still honour the real TTL (capped at 300 s).
+- TCP data path (`Tun2Socks`, used by all protocols): TCP options are parsed
+  only for new SYN sessions instead of every data packet (removes per-packet
+  allocation from the hot path); the TUN download counter runs outside the TUN
+  write lock; idle app TCP sessions are kept for 10 minutes instead of 3
+  minutes so long-lived messaging/SSH/WebSocket flows are not reset during
+  quiet periods on a healthy tunnel.
+- SSH transport (`Connectors`): direct/SSH sockets enable `TCP_NODELAY` and
+  keep-alive for lower small-packet latency and dead-peer detection. No
+  server address, port, protocol, key, credential or profile data changed.
+- Usage persistence (`UsageRepository`/`BdVpnService`): the speed ticker still
+  refreshes live totals every second, while synchronous disk commits happen
+  every 5 s and on every teardown/failure/destroy path, cutting persistent
+  background I/O by 5x. Month rollover handling is unchanged.
+- No UI, server settings, profile fields, native cores, protocol mappings or
+  user data changed. Lint `0` errors; `apksigner` v2 PASS with the same signer
+  `acfc3a7c…62d7d`; `aapt2` reports versionCode 65 / versionName 1.0.64,
+  minSdk 28 / targetSdk 35, native-code `arm64-v8a` `armeabi-v7a`. Real
+  on-device throughput/latency validation on Android 9–17 remains NOT TESTED /
+  BLOCKED from Termux (no adb/device transport). Backup before edit:
+  `bd-all-net-backups/v1064-network-optimizations-20261227T041317Z/`; rollback
+  to the previous published release `v1.0.63` if any field issue is reported.
 
 v1.0.63 universal 32-bit + 64-bit ARM compatibility:
 - `app/build.gradle.kts` `abiFilters` now packages both `armeabi-v7a` and
