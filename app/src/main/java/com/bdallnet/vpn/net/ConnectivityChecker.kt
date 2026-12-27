@@ -54,7 +54,15 @@ object ConnectivityChecker {
         Thread(r, "connectivity-check").apply { isDaemon = true }
     }
 
+    /**
+     * Fixed priority order: Google generate_204 is always the primary check,
+     * Cloudflare generate_204 is the immediate fallback when Google fails.
+     * The remaining endpoints are secondary fallbacks for paths where port 80
+     * or public DNS to those two hosts is temporarily unavailable; they never
+     * take priority over the primary/fallback pair.
+     */
     val endpoints: List<Endpoint> = listOf(
+        // Primary: Google generate_204.
         Endpoint(
             "http://connectivitycheck.gstatic.com/generate_204",
             "connectivitycheck.gstatic.com",
@@ -62,6 +70,7 @@ object ConnectivityChecker {
             "HTTP 204",
             GENERATE_204
         ),
+        // Fallback: Cloudflare generate_204.
         Endpoint(
             "http://cp.cloudflare.com/generate_204",
             "cp.cloudflare.com",

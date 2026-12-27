@@ -98,10 +98,11 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.64-release.apk`, 89,672,391 bytes,
-SHA-256 `c1768377b184f7f97e45cc5bae9ca151be2c285d011968ad120a4ace7d68c7ba`
-(versionCode 65 / versionName 1.0.64); prior artifacts including
-`bd-all-net-v1.0.63-release.apk`, `bd-all-net-v1.0.62-release.apk`,
+`bd-all-net-v1.0.65-release.apk`, 89,672,947 bytes,
+SHA-256 `14794b978583ad342b3e836db7d15c8f066975088b8f0aad6419bfffe950bc5b`
+(versionCode 66 / versionName 1.0.65); prior artifacts including
+`bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
 `bd-all-net-v1.0.57-release.apk`, `bd-all-net-v1.0.56-release.apk`,
@@ -112,6 +113,30 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.65 connectivity stability completion (all protocols):
+- Connectivity checks (`ConnectivityChecker`) keep Google generate_204
+  (`connectivitycheck.gstatic.com/generate_204`) as the primary endpoint and
+  Cloudflare generate_204 (`cp.cloudflare.com/generate_204`) as the immediate
+  fallback; secondary endpoints only run after that pair fails.
+- Genuine tunnel disconnect detection now also checks the real native client
+  processes: `XrayRunner.isAlive()` and `DnsttRunner.isAlive()` are verified
+  together with both `Tun2Socks` TUN reader/timer threads. If Xray, the
+  SlowDNS/HC client, or the TUN data path actually stops while connected, the
+  tunnel is marked OFFLINE and automatically reconnected immediately (up to
+  the existing bounded retry limit).
+- Failed internet probes alone still do not trigger a reconnect: the existing
+  3-consecutive-failure + 30 s grace period is retained, and the last genuine
+  ONLINE state/metrics stay visible during the grace period, preventing false
+  offline flashes and unnecessary reconnects on temporary handoffs.
+- No UI, server settings, profile fields, native cores, protocol mappings or
+  user data changed; all v1.0.64 optimizations preserved. Lint `0` errors;
+  `apksigner` v2 PASS with the same signer `acfc3a7c…62d7d`; `aapt2` reports
+  versionCode 66 / versionName 1.0.65, minSdk 28 / targetSdk 35, native-code
+  `arm64-v8a` `armeabi-v7a`. Real on-device validation on Android 9–17 remains
+  NOT TESTED / BLOCKED from Termux. Backup before edit:
+  `bd-all-net-backups/v1065-connectivity-stability-20261227T043005Z/`; rollback
+  to the previous published release `v1.0.64` if any field issue is reported.
 
 v1.0.64 network performance and stability optimizations (all protocols):
 - DNS data path (`DnsForwarder`, used by VLESS/VMess/Trojan/SSH/SlowDNS):

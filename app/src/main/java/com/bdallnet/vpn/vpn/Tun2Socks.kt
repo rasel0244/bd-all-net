@@ -86,8 +86,12 @@ class Tun2Socks(
         log("Tunnel data path started (mtu=$mtu, mss=$mss, wscale=$OUR_WSCALE)")
     }
 
-    /** True while the TUN read loop is alive; a dead loop means no traffic can flow. */
-    fun isHealthy(): Boolean = running.get() && reader?.isAlive == true
+    /**
+     * True while both the TUN read loop and timer loop are alive; either
+     * thread exiting means traffic or TCP retransmission/timers have stopped.
+     */
+    fun isHealthy(): Boolean =
+        running.get() && reader?.isAlive == true && timer?.isAlive == true
 
     fun stop() {
         running.set(false)

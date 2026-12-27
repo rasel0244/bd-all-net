@@ -74,6 +74,11 @@ class XrayRunner(private val context: Context) {
         return port
     }
 
+    /** True while the real Xray process is still running (not stopped/closed). */
+    fun isAlive(): Boolean = synchronized(stateLock) {
+        !stopped && process?.isAlive == true
+    }
+
     fun stop() {
         val p: Process?
         val t: ProcessTail?

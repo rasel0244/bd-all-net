@@ -227,6 +227,21 @@ class BdVpnService : VpnService() {
 
         fun stackHealthy(): Boolean = synchronized(lock) { stack?.isHealthy() ?: true }
 
+        /**
+         * Returns a concrete reason when the established tunnel is genuinely
+         * gone (TUN data path thread stopped, or the real Xray / SlowDNS
+         * native client process exited), otherwise null. Merely failing one
+         * internet probe is NOT a structural failure and is handled by the
+         * verifier's grace period instead.
+         */
+        fun tunnelFailureReason(): String? = synchronized(lock) {
+            if (cancelled) return null
+            stack?.let { if (!it.isHealthy()) return "Tunnel data path stopped" }
+            xray?.let { if (!it.isAlive()) return "Xray core stopped" }
+            dnstt?.let { if (!it.isAlive()) return "SlowDNS client stopped" }
+            null
+        }
+
         fun teardownAndWait(joinTimeoutMs: Long = WORKER_JOIN_TIMEOUT_MS) {
             cancel()
             val resources: Resources = synchronized(lock) {
@@ -934,15 +949,16 @@ class BdVpnService : VpnService() {
                         }
                         if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
                     }
-                    if (!s.stackHealthy()) {
-                        LogStore.warn("Tunnel data path stopped while connected — reconnecting")
+                    val tunnelFailure = s.tunnelFailureReason()
+                    if (tunnelFailure != null) {
+                        LogStore.warn("$tunnelFailure while connected — reconnecting")
                         VpnStatus.connectivity.value = ConnectivityState.OFFLINE
-                        VpnStatus.connectivityDetail.value = "Tunnel data path stopped"
+                        VpnStatus.connectivityDetail.value = tunnelFailure
                         VpnStatus.connectivityLatencyMs.value = 0
                         VpnStatus.connectivityJitterMs.value = 0
                         VpnStatus.connectivityProbeLossPct.value = 0
                         VpnStatus.connectivityProbes.value = 0
-                        scheduleAutoReconnect(s.profile, "Tunnel data path stopped")
+                        scheduleAutoReconnect(s.profile, tunnelFailure)
                         break
                     }
                     val previousState = VpnStatus.connectivity.value

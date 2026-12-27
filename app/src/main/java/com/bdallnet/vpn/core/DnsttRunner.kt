@@ -180,6 +180,11 @@ class DnsttRunner(private val context: Context) {
         return port
     }
 
+    /** True while the real dnstt/HC client process is still running. */
+    fun isAlive(): Boolean = synchronized(stateLock) {
+        !stopped && process?.isAlive == true
+    }
+
     fun stop() {
         val p: Process?
         val t: ProcessTail?
