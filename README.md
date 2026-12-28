@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.79-release.apk`, 89,819,615 bytes,
-SHA-256 `bb32af56d2f635a28eb25e6c1ab0bbd7165d8e4dd0f3b8a081ed870321c0f754`
-(versionCode 80 / versionName 1.0.79); prior artifacts including
-`bd-all-net-1.0.78-release.apk`, `bd-all-net-1.0.77-release.apk`, `bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
+`bd-all-net-1.0.80-release.apk`, 89,819,883 bytes,
+SHA-256 `2dd34115957c0f63dd850cbe41dfdc960591009bf1adc084f7368752fa0aafda`
+(versionCode 81 / versionName 1.0.80); prior artifacts including
+`bd-all-net-1.0.79-release.apk`, `bd-all-net-1.0.78-release.apk`, `bd-all-net-1.0.77-release.apk`, `bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
 `bd-all-net-v1.0.73-release.apk`, `bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
@@ -114,6 +114,21 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.80 DNS forwarder connect-lock fix:
+- `DnsForwarder` no longer holds a single global lock across the blocking
+  resolver connect/handshake. Previously one slow or unreachable resolver
+  stalled DNS connection setup for every other resolver and every concurrent
+  lookup behind it; a query to a healthy resolver waited for the dead
+  resolver's full connect timeout before it could even start.
+- Connection setup is now serialized per resolver server address, so concurrent
+  lookups to different resolvers connect in parallel while duplicate
+  connections to the same resolver are still prevented. `close()` is checked
+  before and after the blocking connect so a connection created during
+  shutdown is closed instead of leaking.
+- DNS caching, Smart Auto DNS benchmark/ranking, failover, cooldowns, DNS-over-
+  TCP framing, protocols, servers, credentials, SlowDNS endpoint/host/
+  nameserver/public key/MTU, UI and data format are unchanged.
 
 v1.0.79 encrypted `.bd` import filename fix:
 - The Import Config dialog now displays the selected backup's original filename
@@ -1306,6 +1321,23 @@ WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
 
 ## Testing status
 
+- **v1.0.80** DNS forwarder connect-lock fix: local release build,
+  `compileReleaseKotlin`, `lintRelease` (0 errors, 24 pre-existing warnings)
+  and APK verification PASS (`dist/bd-all-net-1.0.80-release.apk`,
+  89,819,883 bytes,
+  SHA-256 `2dd34115957c0f63dd850cbe41dfdc960591009bf1adc084f7368752fa0aafda`,
+  package `com.bdallnet.vpn`, versionCode 81 / versionName 1.0.80, minSdk 28,
+  targetSdk 35, `arm64-v8a` + `armeabi-v7a`, v2 signer `acfc3a7c…62d7d` same
+  as prior releases). JVM concurrency harness against compiled
+  `DnsForwarder` PASS 6/6 after the fix (fast resolver answered while a slow
+  resolver connect was blocked, slow resolver still completes, concurrent
+  same-resolver queries share one connection, connection created after
+  `close()` is closed, no post-close response) and FAIL 4/6 before the fix,
+  proving the harness detects the global-lock stall and shutdown leak.
+  Real-device 10-minute sustained throughput/latency benchmarks for VLESS and
+  SlowDNS RX/VX/FT/HC, and Android 9–17 runtime/UI testing, are NOT TESTED
+  (no adb/device transport from Termux); no measured speed gain is claimed
+  without those on-device measurements.
 - **v1.0.79** encrypted `.bd` import filename fix: local release build,
   `lintRelease` (0 errors, 24 pre-existing warnings), compile and APK
   verification PASS (`dist/bd-all-net-1.0.79-release.apk`, 89,819,615 bytes,

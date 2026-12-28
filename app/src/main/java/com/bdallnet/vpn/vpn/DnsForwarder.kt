@@ -154,7 +154,14 @@ internal class DnsForwarder(
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val connections = ConcurrentHashMap<String, ResolverConn>()
-    private val connectionLock = Any()
+    /**
+     * One lock per resolver instead of a single global lock. Building a
+     * [ResolverConn] performs the blocking resolver connect/handshake; holding
+     * a global lock across that connect stalled DNS queries aimed at every
+     * other resolver behind one slow/dead resolver. Per-server locking still
+     * prevents duplicate connections to the same resolver.
+     */
+    private val connectionLocks = ConcurrentHashMap<String, Any>()
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     /**
      * Resolvers that recently timed out or closed are deprioritised for a
@@ -549,9 +556,17 @@ internal class DnsForwarder(
 
     private fun connection(server: String, connectBudgetMs: Int): ResolverConn {
         connections[server]?.let { if (!it.isClosed()) return it }
-        synchronized(connectionLock) {
+        val lock = connectionLocks.computeIfAbsent(server) { Any() }
+        synchronized(lock) {
             connections[server]?.let { if (!it.isClosed()) return it }
+            if (closed.get()) throw IOException("DNS forwarder is closed")
             val created = ResolverConn(server, connectBudgetMs)
+            if (closed.get()) {
+                // close() may have run while the connect was in flight; do not
+                // leak a connection created after the map was cleared.
+                runCatching { created.close() }
+                throw IOException("DNS forwarder is closed")
+            }
             connections[server] = created
             created.start()
             return created
