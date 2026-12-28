@@ -300,7 +300,7 @@ fun ServersScreen(
     }
     if (exportPasswordOpen) {
         ExportConfigDialog(
-            profileCount = profiles.count { !it.locked },
+            profileCount = ProfileRepository.exportableCount(),
             onDismiss = { exportPasswordOpen = false },
             onConfirm = { mode, password, hardwareId, fileName ->
                 exportPasswordOpen = false
@@ -556,7 +556,7 @@ private fun ServerRow(
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = profile.lockedFileLabel,
+                        text = profile.lockedDisplayTitle,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                         color = BdColors.Ink,
@@ -713,7 +713,7 @@ private fun LockedServerDetailsDialog(profile: Profile, onDismiss: () -> Unit) {
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    profile.lockedFileLabel,
+                    profile.lockedDisplayTitle,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold,
                     color = BdColors.Ink,

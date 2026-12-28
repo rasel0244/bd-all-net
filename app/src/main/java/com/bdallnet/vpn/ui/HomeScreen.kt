@@ -629,7 +629,7 @@ private fun ActiveServerCard(
             Column(Modifier.weight(1f)) {
                 Text(
                     text = active?.let { profile ->
-                        if (profile.locked) profile.lockedFileLabel
+                        if (profile.locked) profile.lockedDisplayTitle
                         else profile.name.trim().ifBlank { profile.server.trim() }.ifBlank { "Unnamed server" }
                     } ?: "No server selected",
                     fontSize = 14.5.sp,

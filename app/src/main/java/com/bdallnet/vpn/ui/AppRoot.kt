@@ -83,6 +83,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 @Composable
 fun AppRoot(
@@ -156,6 +157,9 @@ fun AppRoot(
     var pendingBackupImportUri by remember { mutableStateOf<Uri?>(null) }
     var pendingBackupImportName by remember { mutableStateOf("backup.bd") }
     val importMutex = remember { Mutex() }
+    // Same backup + password callback already running: ignore repeated taps
+    // or duplicate activity-result callbacks without blocking distinct imports.
+    val backupImportsInFlight = remember { ConcurrentHashMap.newKeySet<String>() }
 
     fun importVdns(uri: Uri) {
         importNotice = null
@@ -186,52 +190,62 @@ fun AppRoot(
     }
 
     fun importBackup(uri: Uri, password: String) {
+        // One user import action (including repeated confirm callbacks or
+        // double taps) must never launch overlapping backup imports. Keyed by
+        // the selected backup + password so distinct backups are never dropped.
+        val importKey = "${uri}\u0000$password"
+        if (!backupImportsInFlight.add(importKey)) return
         importNotice = null
         importing = true
         scope.launch {
-            val result = importMutex.withLock {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val selectedDisplayName = BackupManager.displayName(context, uri)
-                            .substringAfterLast('/')
-                            .ifBlank { "backup.bd" }
-                        val bytes = BackupManager.readBytes(context, uri)
-                        val backupFingerprint = BackupManager.fingerprint(bytes)
-                        val backup = BackupManager.decrypt(bytes, password, HardwareId.raw(context))
-                        if (backup.profiles.isEmpty()) {
-                            throw BackupException("This backup does not contain any server profiles.")
-                        }
-                        // Prefer the exact export display name stored inside the
-                        // encrypted metadata; old backups without it keep using
-                        // the selected file name for backward compatibility.
-                        val restoredFileName = BackupManager.resolveImportedFileName(
-                            backup.originalFileName,
-                            selectedDisplayName
-                        )
-                        val prepared = backup.profiles.map { profile ->
-                            profile.copy(
-                                locked = true,
-                                lockMode = backup.mode.name,
-                                lockFileName = restoredFileName
+            try {
+                val result = importMutex.withLock {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val selectedDisplayName = BackupManager.displayName(context, uri)
+                                .substringAfterLast('/')
+                                .ifBlank { "backup.bd" }
+                            val bytes = BackupManager.readBytes(context, uri)
+                            val backupFingerprint = BackupManager.fingerprint(bytes)
+                            val backup = BackupManager.decrypt(bytes, password, HardwareId.raw(context))
+                            if (backup.profiles.isEmpty()) {
+                                throw BackupException("This backup does not contain any server profiles.")
+                            }
+                            // Prefer the exact export display name stored inside the
+                            // encrypted metadata; old backups without it keep using
+                            // the selected file name for backward compatibility.
+                            val restoredFileName = BackupManager.resolveImportedFileName(
+                                backup.originalFileName,
+                                selectedDisplayName
                             )
+                            val prepared = backup.profiles.map { profile ->
+                                profile.copy(
+                                    locked = true,
+                                    lockMode = backup.mode.name,
+                                    lockFileName = restoredFileName
+                                )
+                            }
+                            val outcome = ProfileRepository.importLockedProfiles(
+                                prepared,
+                                backupFingerprint
+                            )
+                            val backupActive = backup.activeId
+                            if (ProfileRepository.activeId.value == null &&
+                                backupActive != null &&
+                                ProfileRepository.profiles.value.any { it.id == backupActive }
+                            ) {
+                                ProfileRepository.setActive(backupActive)
+                            }
+                            backup.profiles.size to outcome
                         }
-                        val outcome = ProfileRepository.importLockedProfiles(
-                            prepared,
-                            backupFingerprint
-                        )
-                        val backupActive = backup.activeId
-                        if (ProfileRepository.activeId.value == null &&
-                            backupActive != null &&
-                            ProfileRepository.profiles.value.any { it.id == backupActive }
-                        ) {
-                            ProfileRepository.setActive(backupActive)
-                        }
-                        backup.profiles.size to outcome
                     }
                 }
+                importing = false
+                importNotice = backupImportNotice(result)
+            } finally {
+                importing = false
+                backupImportsInFlight.remove(importKey)
             }
-            importing = false
-            importNotice = backupImportNotice(result)
         }
     }
 
@@ -249,13 +263,13 @@ fun AppRoot(
                 withContext(Dispatchers.IO) {
                     runCatching {
                         val all = ProfileRepository.profiles.value
-                        val exportable = all.count { !it.locked }
+                        val exportable = ProfileRepository.exportableCount()
                         if (exportable == 0) {
                             throw BackupException(
                                 "No unlocked server profiles to export. Locked configs cannot be exported."
                             )
                         }
-                        val lockedExcluded = all.size - exportable
+                        val lockedExcluded = all.count { it.locked }
                         val plain = ProfileRepository.exportJson()
                         val encrypted = BackupManager.encrypt(
                             plain,
@@ -603,27 +617,26 @@ internal fun openTelegramChannel(context: Context): Boolean {
 private fun backupImportNotice(
     result: Result<Pair<Int, VdnsImportOutcome>>
 ): ImportNotice = result.fold(
-    onSuccess = { (total, outcome) ->
+    onSuccess = { (_, outcome) ->
         val added = outcome.added.size
         val duplicates = outcome.duplicates.size
         when {
             added > 0 && duplicates > 0 -> ImportNotice(
-                "Restored $added locked server${if (added == 1) "" else "s"} from encrypted .bd backup. " +
-                    "Skipped $duplicates existing duplicate${if (duplicates == 1) "" else "s"}.",
+                "Imported $added locked server${if (added == 1) "" else "s"} from encrypted .bd backup. " +
+                    "Skipped $duplicates duplicate profile${if (duplicates == 1) "" else "s"}.",
                 false
             )
             added > 0 -> ImportNotice(
-                "Restored $added locked server${if (added == 1) "" else "s"} from encrypted .bd backup.",
+                "Imported $added locked server${if (added == 1) "" else "s"} from encrypted .bd backup.",
                 false
             )
             duplicates > 0 -> ImportNotice(
-                "Already Imported: this encrypted .bd backup is already on this device; " +
-                    "no new server was added.",
+                "Already Imported: no new server was added. " +
+                    "Skipped $duplicates duplicate profile${if (duplicates == 1) "" else "s"}.",
                 false
             )
             else -> ImportNotice(
-                "Backup decrypted successfully. All $total server${if (total == 1) "" else "s"} " +
-                    "are already present; no new server was added.",
+                "No new server was added from the encrypted .bd backup.",
                 false
             )
         }

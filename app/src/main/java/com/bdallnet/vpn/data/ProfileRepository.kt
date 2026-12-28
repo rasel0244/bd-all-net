@@ -2,11 +2,13 @@ package com.bdallnet.vpn.data
 
 import android.content.Context
 import com.bdallnet.vpn.BdApp
+import com.bdallnet.vpn.core.SlowDnsSupport
 import com.bdallnet.vpn.model.Profile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -127,10 +129,16 @@ object ProfileRepository {
      * lock mode, restored original `.bd` display name and expiry). When the
      * backup fingerprint is already present on a stored locked profile the
      * whole import is skipped as already imported, before any profile is added
-     * or persisted. Legacy locked entries without a fingerprint fall back to
-     * their server-configuration identity. Existing entries, including old
-     * duplicates, are never deleted or modified, and existing unlocked
-     * profiles never block a locked import.
+     * or persisted.
+     *
+     * Duplicate detection uses the stable server-configuration identity of
+     * each profile, not the whole serialized JSON. Display/bookkeeping fields
+     * (id, name, remark, expiry, lock metadata, backup filename and fingerprint)
+     * therefore cannot turn the same server into extra cards, whether it is
+     * repeated inside one backup or appears in a separately exported backup.
+     * Genuinely different server configurations are still imported. Existing
+     * entries, including old duplicates, are never deleted or modified, and
+     * existing unlocked profiles never block a locked import.
      */
     @Synchronized
     fun importLockedProfiles(
@@ -150,21 +158,13 @@ object ProfileRepository {
             )
         }
         val knownIds = _profiles.value.mapTo(mutableSetOf()) { it.id }
-        val knownContentKeys = existingLocked.asSequence()
-            .filter { fingerprint.isEmpty() || it.lockBackupFingerprint.isBlank() }
-            .map { lockedContentKey(it) }
-            .toMutableSet()
-        val seenIncomingKeys = mutableSetOf<String>()
+        val knownServerKeys = existingLocked
+            .mapTo(mutableSetOf()) { lockedServerIdentityKey(it) }
         val added = mutableListOf<Profile>()
         val duplicates = mutableListOf<String>()
         parsed.forEach { profile ->
-            val key = lockedContentKey(profile)
-            val duplicate = if (fingerprint.isEmpty()) {
-                !knownContentKeys.add(key)
-            } else {
-                knownContentKeys.contains(key) || !seenIncomingKeys.add(key)
-            }
-            if (duplicate) {
+            val key = lockedServerIdentityKey(profile)
+            if (!knownServerKeys.add(key)) {
                 duplicates += profile.lockedFileLabel
                 return@forEach
             }
@@ -188,20 +188,41 @@ object ProfileRepository {
     }
 
     /**
-     * Identity of a locked backup profile independent of storage-only fields:
-     * the id is regenerated on import, and the file label may differ if the
-     * selected file was renamed outside the app. The restored original display
-     * name is therefore never allowed to defeat duplicate detection.
+     * Stable identity of a locked profile's actual server configuration.
+     * Display and bookkeeping fields are excluded so the same server repeated
+     * with a different name, expiry or remark is still one profile. Connection
+     * fields that change how a client connects remain part of the identity.
      */
-    private fun lockedContentKey(profile: Profile): String {
-        val obj = profile.toJson()
-        obj.remove("id")
-        obj.remove("locked")
-        obj.remove("lockMode")
-        obj.remove("lockFileName")
-        obj.remove("lockBackupFingerprint")
-        return obj.toString()
-    }
+    private fun lockedServerIdentityKey(profile: Profile): String = serverConfigurationKey(profile)
+
+    /**
+     * Stable identity shared by export and locked import. It covers only the
+     * fields that define the actual server connection; display/bookkeeping
+     * metadata (id, name, remark, expiry, lock fields, filename, fingerprint)
+     * is deliberately excluded.
+     */
+    private fun serverConfigurationKey(profile: Profile): String = listOf(
+        profile.protocol.name,
+        profile.server.trim().lowercase(Locale.ROOT),
+        profile.port.toString(),
+        profile.uuid.trim().lowercase(Locale.ROOT),
+        profile.username.trim(),
+        profile.password,
+        profile.vlessEncryption.trim(),
+        profile.security.trim().lowercase(Locale.ROOT),
+        profile.sni.trim().lowercase(Locale.ROOT),
+        profile.wsPath.trim(),
+        profile.wsHost.trim().lowercase(Locale.ROOT),
+        profile.alterId.toString(),
+        profile.vmessSecurity.trim().lowercase(Locale.ROOT),
+        profile.dnsDomain.trim().trimEnd('.').lowercase(Locale.ROOT),
+        SlowDnsSupport.normalizePubkey(profile.publicKey).lowercase(Locale.ROOT),
+        profile.resolverMode.name,
+        profile.resolver.trim().lowercase(Locale.ROOT),
+        profile.dnsType.name,
+        profile.hcMode.toString(),
+        profile.mtu.toString()
+    ).joinToString("\u0000")
 
     private fun persist(list: List<Profile>) {
         val arr = JSONArray()
@@ -212,24 +233,38 @@ object ProfileRepository {
     /**
      * Export unlocked profiles as a JSON document (used by encrypted .bd
      * backup). Locked profiles are never included and cannot be exported.
+     * Profiles sharing the same stable server configuration are written once:
+     * the first occurrence (with its own name, remark and exact expiry) is kept
+     * unchanged, so export never creates duplicate server cards on import and
+     * never merges or extends expiry.
      */
     fun exportJson(): String {
         load()
         val unlocked = _profiles.value.filterNot { it.locked }
+        val unique = uniqueByServerConfiguration(unlocked)
         val root = JSONObject()
         root.put("app", "BD All Net")
         root.put("version", 1)
         val arr = JSONArray()
-        unlocked.forEach { arr.put(it.toJson()) }
+        unique.forEach { arr.put(it.toJson()) }
         root.put("profiles", arr)
-        val exportedActiveId = _activeId.value?.takeIf { id -> unlocked.any { it.id == id } }
+        val exportedActiveId = _activeId.value?.let { activeId ->
+            val active = unlocked.firstOrNull { it.id == activeId } ?: return@let null
+            val key = serverConfigurationKey(active)
+            unique.firstOrNull { serverConfigurationKey(it) == key }?.id
+        }
         root.put("activeId", exportedActiveId ?: "")
         return root.toString(2)
     }
 
-    /** Number of profiles that are allowed to be exported. */
+    /** Number of unique profiles that are allowed to be exported. */
     fun exportableCount(): Int {
         load()
-        return _profiles.value.count { !it.locked }
+        return uniqueByServerConfiguration(_profiles.value.filterNot { it.locked }).size
+    }
+
+    private fun uniqueByServerConfiguration(profiles: List<Profile>): List<Profile> {
+        val seen = mutableSetOf<String>()
+        return profiles.filter { seen.add(serverConfigurationKey(it)) }
     }
 }

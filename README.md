@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.73-release.apk`, 89,779,891 bytes,
-SHA-256 `d661a3ddf83121da0e493bbc19b95861b0c1a2d9fdd4e81f32648ac14c4fe837`
-(versionCode 74 / versionName 1.0.73); prior artifacts including
-`bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-1.0.75-release.apk`, 89,781,035 bytes,
+SHA-256 `c65afff7c15b16bfe230c6fe175640eb331270a5cb4a87ed84318bf407ecd380`
+(versionCode 76 / versionName 1.0.75); prior artifacts including
+`bd-all-net-v1.0.73-release.apk`, `bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
@@ -113,6 +113,34 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.75 locked backup import/export and card title fixes:
+- Locked backups: `.bd` imports compute a SHA-256 fingerprint of the encrypted
+  backup bytes and use a stable server-configuration identity excluding
+  display/bookkeeping fields (`id`, name, remark, expiry, lock metadata,
+  filename, fingerprint). Re-importing the same Password Only Lock or Hardware
+  ID Lock backup is skipped; repeated same-server variants inside one backup
+  or across separate backups are not duplicated, while genuinely different
+  servers remain importable. Keyed in-flight guards prevent duplicate import
+  callbacks/double taps. Existing profiles and data are never deleted or
+  modified, and existing unlocked profiles do not block locked imports.
+- Export deduplication: `.bd` export writes each unique stable server
+  configuration once, keeping the first occurrence's original name, remark and
+  exact expiry unchanged; expiry is never merged or extended, and `activeId`
+  remaps to the kept representative. Locked profiles remain excluded.
+- Locked server cards: locked cards display each profile's original stored
+  profile name as the title, with the original `.bd` filename kept separately
+  in the locked details dialog and delete confirmation; lock badge, expiry,
+  status, styling and delete action are unchanged. Distinct server
+  configurations are never merged.
+- Daily Telegram join popup: opens once per local calendar day with the
+  approved Bengali design and text, remembers the last shown date across
+  restarts, resets on the next local day, opens
+  `https://t.me/TrickbuzzRaselBD/254` from Join, and dismisses without blocking
+  normal app usage.
+- Includes v1.0.72 VLESS standard/ML-KEM/TLS compatibility and Export Config
+  preferences. All existing VPN protocols, UI, settings, backup encryption,
+  package name, signing identity and user data are preserved.
 
 v1.0.73 locked backup duplicate detection and daily Telegram join popup:
 - Locked backups: `.bd` imports now compute a SHA-256 fingerprint of the

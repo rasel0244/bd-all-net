@@ -179,16 +179,23 @@ data class Profile(
     val locked: Boolean = false,
     /** Backup security mode that imported this locked profile (if known). */
     val lockMode: String = "",
-    /** Original encrypted `.bd` file name; the only label shown for locked entries. */
+    /** Original encrypted `.bd` file name, kept separate from the profile name. */
     val lockFileName: String = "",
     /** SHA-256 fingerprint of the encrypted `.bd` backup that imported this entry. */
     val lockBackupFingerprint: String = ""
 ) {
     val address: String get() = server.trim()
 
-    /** Safe visible label for a locked backup entry (never a server name). */
+    /** Safe visible backup-file label for a locked entry (never a server name). */
     val lockedFileLabel: String
         get() = lockFileName.substringAfterLast('/').ifBlank { "locked-config.bd" }
+
+    /**
+     * Card title for a locked entry: the original profile name from the backup,
+     * falling back to the backup filename only when the backup had no name.
+     */
+    val lockedDisplayTitle: String
+        get() = name.trim().ifBlank { lockedFileLabel }
 
     val hasExpiry: Boolean get() = expiresAt > 0L
 
