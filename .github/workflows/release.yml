@@ -433,6 +433,18 @@ jobs:
             fi
           fi
 
+          if [ ! -f "$WORK/release.json" ]; then
+            echo "Release state for $TAG is unavailable." >&2
+            exit 1
+          fi
+          RELEASE_IS_DRAFT=$(python3 - "$WORK/release.json" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          print("true" if data.get("draft") is True else "false")
+          PY
+          )
+          echo "Target release $TAG is draft=$RELEASE_IS_DRAFT."
+
           shopt -s nullglob
           assets=(release-assets/*)
           [ "${#assets[@]}" -gt 0 ] || { echo "No release assets generated" >&2; exit 1; }
@@ -487,6 +499,16 @@ jobs:
               echo "Asset $name already matches the remote release; skipping."
               SKIPPED=$((SKIPPED + 1))
               continue
+            fi
+
+            # Never delete/replace an asset on an already-published release:
+            # while the old APK is gone GitHub returns HTTP 404 to clients
+            # downloading the still-live latest.json APK URL. Published assets
+            # are immutable; a corrected build must use a new version/tag.
+            if [ "$RELEASE_IS_DRAFT" != "true" ]; then
+              echo "Refusing to modify asset $name on already-published release $TAG." >&2
+              echo "Bump the version/tag and publish a new draft release instead." >&2
+              exit 1
             fi
 
             if [ -n "$existing" ]; then
@@ -592,6 +614,10 @@ jobs:
                   print(f"{item.get('id', '')}\t{item.get('name', '')}")
           PY
           if [ -s "$WORK/legacy-assets.txt" ]; then
+            if [ "$RELEASE_IS_DRAFT" != "true" ]; then
+              echo "Refusing to remove legacy assets from already-published release $TAG." >&2
+              exit 1
+            fi
             while IFS=$'\t' read -r legacy_id legacy_name; do
               [ -n "$legacy_id" ] || continue
               echo "Removing legacy duplicate asset $legacy_name from $TAG."

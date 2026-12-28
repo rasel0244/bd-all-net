@@ -115,6 +115,30 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
 
+v1.0.77 update-system fix:
+- In-app update check now queries the GitHub latest-release API
+  (`https://api.github.com/repos/rasel0244/bd-all-net/releases/latest`), reads
+  the actual APK asset `name`, `browser_download_url`, `size` and `digest`
+  from the release asset list, and cross-checks them against the release's
+  `latest.json` manifest; it never constructs or guesses an APK URL.
+- GitHub HTTP 301/302/303/307/308 asset redirects are followed explicitly
+  with HTTPS-only enforcement, and the downloaded APK must match the expected
+  HTTP 2xx status, byte size, SHA-256 checksum, package name, versionCode,
+  versionName and signing certificate before Android's installer is opened.
+- The update status shows the available version/build, download progress and
+  clear errors when the release, manifest or APK asset is unavailable.
+  Existing Settings/update-popup UI, protocols, configurations, package name,
+  app data and signing identity are preserved.
+- Root cause of the v1.0.75 `Download server returned HTTP 404`: the release
+  workflow replaced assets on the already-published v1.0.76 release by
+  deleting the old APK before uploading the replacement. The live
+  `latest.json` still advertised that APK URL while the asset was absent.
+  The workflow now builds/uploads a new release as a draft and publishes only
+  after every asset is verified, and refuses to delete or replace assets on an
+  already-published release (a corrected build uses a new version/tag).
+  Existing v1.0.75 installations can update now that the v1.0.76 assets are
+  stable, and new builds use the hardened updater above.
+
 v1.0.76 Smart Auto DNS:
 - Adds `SmartDnsResolver` for ordinary tunnel DNS. It builds per-network
   candidates from the active non-VPN Android networks' DNS servers
@@ -1231,14 +1255,15 @@ WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
   cache). Other UDP (e.g. QUIC) receives an ICMP port-unreachable from the data
   path so apps fall back to TCP quickly instead of waiting for a silent timeout.
   IPv6 is not routed.
-- **Check for Updates** reads the latest GitHub Release manifest at
-  `https://github.com/rasel0244/bd-all-net/releases/latest/download/latest.json`
-  (override for testing with `-PupdateManifestUrl=…`). It compares the manifest
-  `versionCode` with the installed build, downloads the HTTPS APK into app
-  cache, verifies its SHA-256, size, package name, version and signing
-  certificate, then opens Android's own package installer. Installing requires
-  the user to allow "install unknown apps" for BD All Net; the app never
-  installs silently.
+- **Check for Updates** queries the GitHub latest-release API at
+  `https://api.github.com/repos/rasel0244/bd-all-net/releases/latest`, reads
+  the release's actual APK asset `name`/`browser_download_url`/`size`/`digest`
+  and cross-checks them with the attached `latest.json` manifest. It compares
+  the manifest `versionCode` with the installed build, follows GitHub HTTPS
+  redirects to download the APK into app cache, verifies HTTP status, file
+  size, SHA-256, package name, version and signing certificate, then opens
+  Android's own package installer. Installing requires the user to allow
+  "install unknown apps" for BD All Net; the app never installs silently.
 - Hardware ID is a one-way SHA-256 prefix derived from `ANDROID_ID`; no
   license-key or server-side identity check exists.
 
