@@ -25,7 +25,6 @@ import com.bdallnet.vpn.core.XrayRunner
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.data.ProfileRepository
 import com.bdallnet.vpn.data.UsageRepository
-import com.bdallnet.vpn.model.DnsType
 import com.bdallnet.vpn.model.Profile
 import com.bdallnet.vpn.model.Protocol
 import com.bdallnet.vpn.model.ResolverMode
@@ -69,9 +68,6 @@ class BdVpnService : VpnService() {
         private const val AUTO_RECONNECT_BASE_MS = 3_000L
         private const val AUTO_RECONNECT_MAX_MS = 60_000L
         private const val NETWORK_RECONNECT_COOLDOWN_MS = 12_000L
-        /** Let a new underlying network settle before re-benchmarking HC modes. */
-        private const val HC_NETWORK_REEVAL_DEBOUNCE_MS = 20_000L
-        private const val HC_NETWORK_REEVAL_COOLDOWN_MS = 90_000L
         private const val DNS_TIMEOUT_STANDARD_MS = 6_000L
         private const val DNS_TIMEOUT_SLOWDNS_MS = 12_000L
 
@@ -315,8 +311,6 @@ class BdVpnService : VpnService() {
     private var autoReconnectAttempts = 0
     private var autoReconnectTriggered = false
     private var lastNetworkReconnectAt = 0L
-    private var lastHcReevalAt = 0L
-    private var hcReevalGeneration = 0L
     private var reconnectGeneration = 0L
     private var destroyed = false
     private var nextSessionId = 0L
@@ -370,56 +364,17 @@ class BdVpnService : VpnService() {
                 // Do not disconnect here. A brief handoff or validation update
                 // may leave the tunnel fully usable; waking the verifier gives
                 // it a chance to prove connectivity before any reconnect.
+                // Never tear down an established tunnel just to re-rank DNS or
+                // HC record modes: the saved mode benchmark is scoped to the
+                // network fingerprint, so a later natural reconnect (or a real
+                // verifier failure) picks the new network's fresh benchmark.
+                // Forcing a reconnect here interrupted healthy transfers on
+                // every link/DNS callback.
                 LogStore.info("Network change detected ($reason) — verifying tunnel before any reconnect")
                 current.requestVerificationNow(reason)
-                // For AUTO HC SlowDNS profiles the saved benchmark is scoped
-                // to the underlying network fingerprint. After a genuine
-                // network change and a stable-handoff debounce, run one
-                // controlled reconnect so the fresh connect re-benchmarks
-                // RX/VX/FT on the new network; repeated callbacks are coalesced.
-                scheduleHcModeReevaluation(current, profile, reason)
             }
             else -> Unit
         }
-    }
-
-    private fun isHcAutoSlowDnsProfile(profile: Profile): Boolean {
-        val slowDns = profile.protocol == Protocol.SLOWDNS ||
-            (profile.protocol.usesXray && profile.usesDnstt)
-        return slowDns && profile.hcMode && profile.dnsType == DnsType.AUTO
-    }
-
-    private fun scheduleHcModeReevaluation(
-        current: ConnectSession,
-        profile: Profile,
-        reason: String
-    ) {
-        if (!isHcAutoSlowDnsProfile(profile)) return
-        val generation = synchronized(stateLock) {
-            if (destroyed) return
-            val now = System.currentTimeMillis()
-            if (now - lastHcReevalAt < HC_NETWORK_REEVAL_COOLDOWN_MS) return
-            lastHcReevalAt = now
-            ++hcReevalGeneration
-        }
-        mainHandler.postDelayed({
-            var run = false
-            synchronized(stateLock) {
-                run = !destroyed && generation == hcReevalGeneration &&
-                    session === current && !current.cancelled &&
-                    VpnStatus.phase.value == VpnPhase.CONNECTED
-            }
-            if (run) {
-                LogStore.info(
-                    "SlowDNS HC AUTO: network changed ($reason) — re-evaluating " +
-                        "RX/VX/FT modes on the new network"
-                )
-                scheduleAutoReconnect(
-                    profile,
-                    "SlowDNS HC AUTO: re-evaluating modes after network change"
-                )
-            }
-        }, HC_NETWORK_REEVAL_DEBOUNCE_MS)
     }
 
     private fun claimNetworkReconnect(now: Long, cooldownMs: Long): Boolean {

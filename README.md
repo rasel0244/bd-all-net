@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.77-release.apk`, 89,813,607 bytes,
-SHA-256 `de143d69869e37f4ff0a05eb3fa66aba891c402465347d565a1c0d80c14769b9`
-(versionCode 78 / versionName 1.0.77); prior artifacts including
-`bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
+`bd-all-net-1.0.78-release.apk`, 89,812,715 bytes,
+SHA-256 `ac70fd288a3841b7898ae334dea7151670c02dc23ef234bb6ccd414272d6e03d`
+(versionCode 79 / versionName 1.0.78); prior artifacts including
+`bd-all-net-1.0.77-release.apk`, `bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
 `bd-all-net-v1.0.73-release.apk`, `bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
@@ -114,6 +114,23 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.78 stability fixes:
+- `BdVpnService` no longer forces an HC AUTO SlowDNS reconnect 20 seconds
+  after any underlying network/DNS callback while the tunnel is CONNECTED.
+  The verifier still proves connectivity on network changes and reconnects
+  only on real connectivity failures; HC mode re-benchmarking now happens on
+  the next natural reconnect or verifier-triggered reconnect instead of
+  interrupting healthy sustained transfers.
+- `Tun2Socks` out-of-order reassembly now orders TCP sequence numbers with
+  proper 32-bit wrap-around (0xFFFFFFFF → 0) during long sustained transfers.
+- TCP timeout retransmission resends only the oldest unacknowledged segment
+  per timer tick instead of every expired segment in one burst, avoiding
+  synchronized retransmission storms on high-latency SlowDNS/VLESS paths.
+- Cumulative ACK RTT sampling uses the newest covered non-retransmitted
+  segment once per ACK, so stale queued segments no longer inflate srtt/RTO.
+  No protocol, DNS selection, transport, server, credential, UI or data
+  format was changed.
 
 v1.0.77 update-system fix:
 - In-app update check now queries the GitHub latest-release API
@@ -1269,6 +1286,18 @@ WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
 
 ## Testing status
 
+- **v1.0.78** stability fixes: local release build, `lintRelease` (0 errors)
+  and APK verification PASS (`dist/bd-all-net-1.0.78-release.apk`,
+  89,812,715 bytes,
+  SHA-256 `ac70fd288a3841b7898ae334dea7151670c02dc23ef234bb6ccd414272d6e03d`,
+  package `com.bdallnet.vpn`, versionCode 79 / versionName 1.0.78, minSdk 28,
+  targetSdk 35, `arm64-v8a` + `armeabi-v7a`, v2 signer `acfc3a7c…62d7d` same
+  as prior releases). JVM harness PASS 6/6 covering 32-bit sequence-wrap
+  ordering, single-head RTT timeout retransmit pacing, ACK head advance and
+  cumulative-ACK RTT sampling. On-device 10-minute sustained throughput/latency
+  benchmarks for VLESS and SlowDNS RX/VX/FT, and Android 9–17 runtime/UI
+  testing, are NOT TESTED (no adb/device transport from Termux); no speed
+  gain is claimed without those measurements.
 - **v1.0.77** update-system fix: local release build, `lintRelease` and APK
   verification PASS; GitHub Release `v1.0.77` published from a draft and
   live-verified (`bd-all-net-1.0.77-release.apk`, 89,813,607 bytes,

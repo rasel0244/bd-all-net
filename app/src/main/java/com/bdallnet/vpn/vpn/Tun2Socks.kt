@@ -55,6 +55,21 @@ class Tun2Socks(
         const val MAX_RECV_QUEUE = 1024 * 1024
         const val MAX_IN_FLIGHT = 4 * 1024 * 1024
         const val OOO_LIMIT = 256 * 1024
+
+        /**
+         * Order TCP sequence numbers with 32-bit wrap-around. A plain
+         * TreeMap<Long, _> sorts 0x00000010 before 0xFFFFFFF0, which makes the
+         * out-of-order buffer unable to drain after a sequence wrap during a
+         * long sustained transfer.
+         */
+        private val SEQ_ORDER = Comparator<Long> { a, b ->
+            val diff = (a - b) and SEQ_MASK
+            when {
+                diff == 0L -> 0
+                diff < 0x80000000L -> 1
+                else -> -1
+            }
+        }
     }
 
     private val mss = (mtu - 40).coerceIn(536, 1400)
@@ -553,7 +568,7 @@ class Tun2Socks(
         @Volatile var stream: Duplex? = null
         @Volatile private var lastAdvertisedAvail = MAX_RECV_QUEUE
         private val pumpsStarted = AtomicBoolean(false)
-        private val ooo = java.util.TreeMap<Long, ByteArray>()
+        private val ooo = java.util.TreeMap<Long, ByteArray>(SEQ_ORDER)
         @Volatile private var oooBytes = 0
         private var clientFin = false
         private var srtt = 0L
@@ -723,15 +738,23 @@ class Tun2Socks(
             var fastResend: Sent? = null
             synchronized(unacked) {
                 val previousUna = sndUna
+                var rttSampleMs = 0L
                 while (unacked.isNotEmpty()) {
                     val first = unacked.peekFirst() ?: break
                     if (seqLE(first.end, ack)) {
                         unacked.removeFirst()
                         if (first.retries == 0 && first.flags and FLAG_FIN == 0) {
-                            sampleRtt(now - first.sentAt)
+                            // One RTT sample per ACK from the newest
+                            // non-retransmitted segment it covers. Sampling
+                            // every segment in a cumulative ACK weights old
+                            // queued segments and inflates srtt/RTO under
+                            // sustained traffic.
+                            val ms = now - first.sentAt
+                            if (ms > 0) rttSampleMs = ms
                         }
                     } else break
                 }
+                if (rttSampleMs > 0) sampleRtt(rttSampleMs)
                 val ackAdvanced = seqLT(previousUna, ack) && seqLE(ack, sndNxt)
                 if (seqLE(sndUna, ack) && seqLE(ack, sndNxt)) sndUna = ack
                 if (ackAdvanced) {
@@ -952,24 +975,38 @@ class Tun2Socks(
 
         fun retransmit(now: Long) {
             if (closed) return
-            val resend = ArrayList<Sent>()
+            var resend: Sent? = null
+            var limitReached = false
             synchronized(unacked) {
-                for (s in unacked) {
-                    val effRto = minOf(rto shl minOf(s.retries, 4), 15_000L)
-                    if (now - s.sentAt >= effRto) resend.add(s)
+                // Timeout recovery resends only the oldest unacknowledged
+                // segment. The previous loop resent every segment whose
+                // individual timer had expired in the same tick, producing a
+                // full-window retransmission burst after any high-latency
+                // stall or brief loss on SlowDNS/VLESS and worsening
+                // congestion. Once the head is acknowledged the next due
+                // segment becomes the head on a later tick.
+                val first = unacked.peekFirst() ?: return
+                val effRto = minOf(rto shl minOf(first.retries, 4), 15_000L)
+                if (now - first.sentAt < effRto) return
+                if (first.retries >= 8) {
+                    limitReached = true
+                } else {
+                    first.retries += 1
+                    first.sentAt = now
+                    resend = first
                 }
             }
-            for (s in resend) {
-                if (s.retries >= 8) {
-                    log("TCP ${ipString(dstIp)}:$dstPort retransmit limit reached")
-                    reset()
-                    return
-                }
-                s.retries += 1
-                s.sentAt = now
-                writeTcp(dstIp, dstPort, srcIp, srcPort, s.seq, rcvNxt, s.flags, s.payload,
-                    window = receiveWindowField(), options = s.options)
+            if (limitReached) {
+                log("TCP ${ipString(dstIp)}:$dstPort retransmit limit reached")
+                reset()
+                return
             }
+            val s = resend ?: return
+            if (closed) return
+            val stillHead = synchronized(unacked) { unacked.peekFirst() === s }
+            if (!stillHead) return
+            writeTcp(dstIp, dstPort, srcIp, srcPort, s.seq, rcvNxt, s.flags, s.payload,
+                window = receiveWindowField(), options = s.options)
         }
 
         private fun inFlight(): Long = (sndNxt - sndUna) and SEQ_MASK
