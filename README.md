@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.76-release.apk`, 89,806,019 bytes,
-SHA-256 `c7e725b1194e9207f42172572e326450388a64f452412ab0e01cf0d2efa63377`
-(versionCode 77 / versionName 1.0.76); prior artifacts including
-`bd-all-net-v1.0.75-release.apk`,
+`bd-all-net-1.0.77-release.apk`, 89,813,607 bytes,
+SHA-256 `de143d69869e37f4ff0a05eb3fa66aba891c402465347d565a1c0d80c14769b9`
+(versionCode 78 / versionName 1.0.77); prior artifacts including
+`bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
 `bd-all-net-v1.0.73-release.apk`, `bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
@@ -1269,6 +1269,17 @@ WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
 
 ## Testing status
 
+- **v1.0.77** update-system fix: local release build, `lintRelease` and APK
+  verification PASS; GitHub Release `v1.0.77` published from a draft and
+  live-verified (`bd-all-net-1.0.77-release.apk`, 89,813,607 bytes,
+  SHA-256 `de143d69869e37f4ff0a05eb3fa66aba891c402465347d565a1c0d80c14769b9`,
+  package `com.bdallnet.vpn`, versionCode 78 / versionName 1.0.77, minSdk 28,
+  targetSdk 35, `arm64-v8a` + `armeabi-v7a`, v2 signer `acfc3a7c…62d7d` same
+  as prior releases). Live latest-release API, `latest.json`, asset `size`/
+  `digest`, HTTPS 302 redirect download and full-file SHA-256 consistency
+  PASS; legacy v1.0.75 update path now reaches HTTP 200 on the live asset.
+  On-device Settings/installer UI and Android 9–17 runtime testing NOT
+  TESTED (no adb/device transport from Termux).
 - Kotlin compilation and APK packaging: PASS (release). **v1.0.48**
   release build: `dist/bd-all-net-v1.0.48-release.apk` (34,653,159 bytes,
   SHA-256 `e18c7b26848369ff3e8ea8eff15e20092e7bc042eadd7e6b785c0c897f74c031`),
