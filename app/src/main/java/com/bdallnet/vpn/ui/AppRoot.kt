@@ -59,6 +59,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import com.bdallnet.vpn.BuildConfig
 import com.bdallnet.vpn.data.BackupException
+import com.bdallnet.vpn.data.BackupExportNameStore
+import com.bdallnet.vpn.data.BackupFileNames
 import com.bdallnet.vpn.data.BackupManager
 import com.bdallnet.vpn.data.BackupSecurityMode
 import com.bdallnet.vpn.data.DailyTelegramPopupStore
@@ -182,8 +184,17 @@ fun AppRoot(
         importNotice = null
         val name = BackupManager.displayName(context, uri)
         if (BackupManager.isBackupFileName(name)) {
-            pendingBackupImportName = name
+            // Never show a generated provider/cache ID even briefly.
+            pendingBackupImportName = BackupFileNames.friendlySelectedName(name)
             pendingBackupImportUri = uri
+            scope.launch {
+                val resolved = withContext(Dispatchers.IO) {
+                    BackupManager.resolveBackupNameForDialog(context, uri, name)
+                }
+                if (pendingBackupImportUri == uri) {
+                    pendingBackupImportName = resolved
+                }
+            }
         } else {
             importVdns(uri)
         }
@@ -202,9 +213,9 @@ fun AppRoot(
                 val result = importMutex.withLock {
                     withContext(Dispatchers.IO) {
                         runCatching {
-                            val selectedDisplayName = BackupManager.displayName(context, uri)
-                                .substringAfterLast('/')
-                                .ifBlank { "backup.bd" }
+                            val selectedDisplayName = BackupFileNames.friendlySelectedName(
+                                BackupManager.displayName(context, uri)
+                            )
                             val bytes = BackupManager.readBytes(context, uri)
                             val backupFingerprint = BackupManager.fingerprint(bytes)
                             val backup = BackupManager.decrypt(bytes, password, HardwareId.raw(context))
@@ -217,6 +228,13 @@ fun AppRoot(
                             val restoredFileName = BackupManager.resolveImportedFileName(
                                 backup.originalFileName,
                                 selectedDisplayName
+                            )
+                            // Remember the recovered original name for this exact file
+                            // so future imports never fall back to a provider cache ID.
+                            BackupExportNameStore.remember(
+                                context,
+                                backupFingerprint,
+                                restoredFileName
                             )
                             val prepared = backup.profiles.map { profile ->
                                 profile.copy(
@@ -279,6 +297,11 @@ fun AppRoot(
                             originalFileName
                         )
                         BackupManager.writeBytes(context, uri, encrypted)
+                        BackupExportNameStore.remember(
+                            context,
+                            BackupManager.fingerprint(encrypted),
+                            originalFileName
+                        )
                         BackupExportOutcome(
                             bytes = encrypted.size,
                             mode = mode,

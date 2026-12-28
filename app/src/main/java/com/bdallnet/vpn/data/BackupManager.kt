@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.bdallnet.vpn.model.Profile
+import com.bdallnet.vpn.util.HardwareId
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -82,7 +83,6 @@ object BackupManager {
     private const val MAX_HW_BYTES = 128
     private const val MAX_FILE_BYTES = 4 * 1024 * 1024
     private const val MAX_PROFILES = 500
-    private const val MAX_FILE_NAME_CHARS = 255
 
     /** Authenticated, encrypted JSON metadata key holding the export file name. */
     private const val KEY_BACKUP_FILE_NAME = "backupFileName"
@@ -115,24 +115,67 @@ object BackupManager {
         return out.toString()
     }
 
-    fun displayName(context: Context, uri: Uri): String {
-        val queried = runCatching {
-            context.contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
+    private fun queryDisplayName(context: Context, uri: Uri): String? {
+        // First query the standard OpenableColumns.DISPLAY_NAME projection;
+        // some custom providers reject explicit projections, so retry with a
+        // null projection and read the same column from the full row.
+        val projections = arrayOf<Array<String>?>(arrayOf(OpenableColumns.DISPLAY_NAME), null)
+        for (projection in projections) {
+            val name = runCatching {
+                context.contentResolver.query(
+                    uri,
+                    projection,
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (!cursor.moveToFirst()) return@use null
                     val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     if (index >= 0) cursor.getString(index) else null
-                } else null
-            }
-        }.getOrNull()
-        return queried?.takeIf { it.isNotBlank() }
-            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-            ?: "backup$EXTENSION"
+                }
+            }.getOrNull()
+            if (!name.isNullOrBlank()) return name
+        }
+        return null
+    }
+
+    fun displayName(context: Context, uri: Uri): String {
+        val queried = queryDisplayName(context, uri)
+        val candidate = queried?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.takeIf { it.isNotBlank() }
+        val base = candidate?.let(BackupFileNames::baseName)
+        return BackupFileNames.sanitizeStandalone(base)
+            ?: BackupFileNames.FALLBACK_BACKUP_NAME
+    }
+
+    /**
+     * Resolve the filename shown in the Import Config dialog. Normal document
+     * providers already return the exact original filename. When a provider
+     * exposes a generated cache name (for example Telegram's
+     * 5_6165870889976997178.bd), recover the original name from the local
+     * export history or the backup's authenticated filename metadata using the
+     * device-local saved export password, without ever showing the generated ID.
+     */
+    fun resolveBackupNameForDialog(
+        context: Context,
+        uri: Uri,
+        selectedName: String
+    ): String {
+        val friendly = BackupFileNames.friendlySelectedName(selectedName)
+        if (!BackupFileNames.isGeneratedCacheFileName(selectedName)) return friendly
+        val bytes = runCatching { readBytes(context, uri) }.getOrNull() ?: return friendly
+        val backupFingerprint = fingerprint(bytes)
+        BackupExportNameStore.lookup(context, backupFingerprint)?.let { remembered ->
+            BackupFileNames.safeOriginalFileName(remembered)?.let { return it }
+        }
+        val savedPassword = ExportPasswordStore.load(context)
+        if (!savedPassword.isNullOrEmpty()) {
+            val original = runCatching {
+                decrypt(bytes, savedPassword, HardwareId.raw(context)).originalFileName
+            }.getOrNull()
+            BackupFileNames.safeOriginalFileName(original)?.let { return it }
+        }
+        return friendly
     }
 
     /**
@@ -141,26 +184,11 @@ object BackupManager {
      * A file exported by this version carries its exact original display name
      * inside the encrypted payload; prefer it over the possibly renamed file
      * currently selected from storage. Legacy backups without metadata keep
-     * using the selected file's display name.
+     * using the selected file's display name, but generated cache/provider
+     * names are never displayed.
      */
-    fun resolveImportedFileName(originalFileName: String?, selectedDisplayName: String): String {
-        val fallback = sanitizeDisplayName(selectedDisplayName) ?: "backup$EXTENSION"
-        return sanitizeDisplayName(originalFileName) ?: fallback
-    }
-
-    /**
-     * Keep spaces, capitalization, dots, brackets and other special characters
-     * exactly as exported, while rejecting path components and control chars.
-     */
-    private fun sanitizeDisplayName(raw: String?): String? {
-        val value = raw?.takeIf { it.isNotBlank() } ?: return null
-        if (value.length > MAX_FILE_NAME_CHARS) return null
-        if (value == "." || value == "..") return null
-        if (value.any { it.code < 0x20 || it.code == 0x7F || it == '/' || it == '\\' }) {
-            return null
-        }
-        return value
-    }
+    fun resolveImportedFileName(originalFileName: String?, selectedDisplayName: String): String =
+        BackupFileNames.resolveImportedFileName(originalFileName, selectedDisplayName)
 
     /** Export passwords must be at least 8 characters; there is no confirm field. */
     fun validatePassword(password: String): String? {

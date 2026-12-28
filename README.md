@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.78-release.apk`, 89,812,723 bytes,
-SHA-256 `7ca640ed639bd51b760ad9fc1dc0d472f65b06a4200e25e27ac49c3cedae89d2`
-(versionCode 79 / versionName 1.0.78); prior artifacts including
-`bd-all-net-1.0.77-release.apk`, `bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
+`bd-all-net-1.0.79-release.apk`, 89,819,607 bytes,
+SHA-256 `65b542a7bd1d33f091a6e5faa1ded7266a4440c88266f3ef3f67dbaa23582afe`
+(versionCode 80 / versionName 1.0.79); prior artifacts including
+`bd-all-net-1.0.78-release.apk`, `bd-all-net-1.0.77-release.apk`, `bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
 `bd-all-net-v1.0.73-release.apk`, `bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
@@ -114,6 +114,26 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.79 encrypted `.bd` import filename fix:
+- The Import Config dialog now displays the selected backup's original filename
+  instead of provider-generated cache IDs such as `5_6165870889976997178.bd`
+  (Telegram-style `<dc>_<documentId>.bd`).
+- `ContentResolver` still queries `OpenableColumns.DISPLAY_NAME` first (with a
+  null-projection retry for custom providers and safe URI fallback). Generated
+  numeric/hex, UUID and temp/cache names are detected and never shown.
+- Original filenames are preserved exactly across spaces, Bangla text, emoji,
+  brackets and special characters, and restored from the authenticated
+  encrypted metadata during import. A local fingerprint map remembers exact
+  original names for exported/imported `.bd` files; for generated provider
+  names the dialog recovers the embedded name using the device-local saved
+  export password before password entry when available.
+- AES-256-GCM/PBKDF2, password verification, Hardware ID validation, `.bd`
+  format, backup files, existing UI styling and unrelated app functionality
+  are unchanged. A generated-name backup from another device with an unknown
+  password cannot be decrypted before password entry; the dialog shows neutral
+  `backup.bd` instead of the generated ID, then restores the embedded original
+  filename after successful import.
 
 v1.0.78 stability fixes:
 - `BdVpnService` no longer forces an HC AUTO SlowDNS reconnect 20 seconds
@@ -1286,6 +1306,21 @@ WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
 
 ## Testing status
 
+- **v1.0.79** encrypted `.bd` import filename fix: local release build,
+  `lintRelease` (0 errors, 24 pre-existing warnings), compile and APK
+  verification PASS (`dist/bd-all-net-1.0.79-release.apk`, 89,819,607 bytes,
+  SHA-256 `65b542a7bd1d33f091a6e5faa1ded7266a4440c88266f3ef3f67dbaa23582afe`,
+  package `com.bdallnet.vpn`, versionCode 80 / versionName 1.0.79, minSdk 28,
+  targetSdk 35, `arm64-v8a` + `armeabi-v7a`, v2 signer `acfc3a7c…62d7d` same
+  as prior releases). JVM filename harness PASS 23/23 (spaces, Bangla, emoji,
+  special characters, generated cache/provider IDs, embedded-name preference,
+  legacy fallback, locked labels); backup crypto harness PASS 12/12 (embedded
+  filename round trip, no plaintext filename in header, wrong password/tamper
+  rejection, Hardware ID same/different device, password validation).
+  On-device/UI file-picker testing with the exact screenshot file is NOT
+  TESTED (no adb/device transport from Termux). Changes are filename-only;
+  backup crypto, Hardware ID checks, format, credentials and UI styling are
+  unchanged.
 - **v1.0.78** stability fixes: local release build, `lintRelease` (0 errors)
   and APK verification PASS (`dist/bd-all-net-1.0.78-release.apk`,
   89,812,723 bytes,
