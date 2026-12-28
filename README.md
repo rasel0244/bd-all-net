@@ -98,8 +98,8 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.79-release.apk`, 89,819,607 bytes,
-SHA-256 `65b542a7bd1d33f091a6e5faa1ded7266a4440c88266f3ef3f67dbaa23582afe`
+`bd-all-net-1.0.79-release.apk`, 89,819,615 bytes,
+SHA-256 `bb32af56d2f635a28eb25e6c1ab0bbd7165d8e4dd0f3b8a081ed870321c0f754`
 (versionCode 80 / versionName 1.0.79); prior artifacts including
 `bd-all-net-1.0.78-release.apk`, `bd-all-net-1.0.77-release.apk`, `bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
 `bd-all-net-v1.0.73-release.apk`, `bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
@@ -1308,8 +1308,8 @@ WebSocket + TLS) against the shipped binary. Note that Xray 26.x removed
 
 - **v1.0.79** encrypted `.bd` import filename fix: local release build,
   `lintRelease` (0 errors, 24 pre-existing warnings), compile and APK
-  verification PASS (`dist/bd-all-net-1.0.79-release.apk`, 89,819,607 bytes,
-  SHA-256 `65b542a7bd1d33f091a6e5faa1ded7266a4440c88266f3ef3f67dbaa23582afe`,
+  verification PASS (`dist/bd-all-net-1.0.79-release.apk`, 89,819,615 bytes,
+  SHA-256 `bb32af56d2f635a28eb25e6c1ab0bbd7165d8e4dd0f3b8a081ed870321c0f754`,
   package `com.bdallnet.vpn`, versionCode 80 / versionName 1.0.79, minSdk 28,
   targetSdk 35, `arm64-v8a` + `armeabi-v7a`, v2 signer `acfc3a7c…62d7d` same
   as prior releases). JVM filename harness PASS 23/23 (spaces, Bangla, emoji,
