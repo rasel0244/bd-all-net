@@ -1,16 +1,20 @@
 package com.bdallnet.vpn.vpn
 
+import com.bdallnet.vpn.core.SmartDnsResolver
 import com.bdallnet.vpn.net.Duplex
 import java.io.IOException
+import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -31,7 +35,8 @@ import kotlin.random.Random
 internal class DnsForwarder(
     private val opener: (String, Int, Int) -> Duplex,
     private val log: (String) -> Unit,
-    private val timeoutMs: Long
+    private val timeoutMs: Long,
+    private val smartDns: SmartDnsResolver? = null
 ) {
     private data class CacheEntry(val response: ByteArray, val expiresAt: Long)
     private data class Question(
@@ -161,6 +166,15 @@ internal class DnsForwarder(
      */
     private val failedUntil = ConcurrentHashMap<String, Long>()
     @Volatile private var lastWorking: String? = null
+    @Volatile private var lastNetworkFingerprint: String? = null
+    private val benchmarkRunning = AtomicBoolean(false)
+    @Volatile private var lastBenchmarkAt = 0L
+    @Volatile private var lastBenchmarkFingerprint = ""
+    /** SlowDNS tunnels carry higher round-trip latency; give probes more room there. */
+    private val benchmarkConnectTimeoutMs = if (timeoutMs > 8_000L) 4_000 else 2_500
+    private val benchmarkQueryTimeoutMs = if (timeoutMs > 8_000L) 4_000L else 2_500L
+    private val benchmarkTaskTimeoutMs =
+        benchmarkConnectTimeoutMs + 2L * (benchmarkConnectTimeoutMs + benchmarkQueryTimeoutMs) + 2_000L
     private val pool = ThreadPoolExecutor(
         0,
         64,
@@ -206,26 +220,38 @@ internal class DnsForwarder(
     private fun resolve(server: String, query: ByteArray): ByteArray? {
         val total = timeoutMs.coerceAtLeast(1500)
         val deadline = System.currentTimeMillis() + total
-        // Prefer the resolver the client asked for. If that resolver is
-        // blocked/slow through the tunnel, transparently fall back to other
-        // well-known resolvers over the same tunnelled connection path so a
-        // connected tunnel is not left without DNS (apps failing to resolve =
-        // "connected but no internet").
-        val candidates = ArrayList<String>(6)
+        refreshSmartDnsNetwork()
+        val smart = smartDns
+        maybeStartSmartBenchmark()
+        // Smart Auto DNS ranks genuine resolver measurements per underlying
+        // network. Its selected resolver is preferred for ordinary tunnel DNS;
+        // ranked runners-up and the usual public fallbacks keep automatic
+        // failover working if the selected resolver becomes slow or unreachable.
+        val smartRanked = smart
+            ?.preferredSelection()
+            ?.ranked
+            ?.map { it.address }
+            ?.distinct()
+            .orEmpty()
+        val candidates = ArrayList<String>(10)
         val now = System.currentTimeMillis()
         fun healthy(address: String): Boolean = (failedUntil[address] ?: 0L) <= now
-        // Healthy resolvers first: the requested resolver, then the last one
-        // that actually answered, then the remaining public fallbacks.
-        if (healthy(server)) candidates += server
+        for (address in smartRanked) {
+            if (healthy(address) && address !in candidates) candidates += address
+        }
+        // Then the resolver the client asked for, the last one that actually
+        // answered, and the remaining public fallbacks.
+        if (healthy(server) && server !in candidates) candidates += server
         lastWorking?.let { preferred ->
-            if (preferred != server && healthy(preferred) && preferred !in candidates) {
-                candidates += preferred
-            }
+            if (preferred !in candidates && healthy(preferred)) candidates += preferred
         }
         for (alt in FALLBACK_RESOLVERS) {
             if (alt !in candidates && healthy(alt)) candidates += alt
         }
         // Last-resort pass keeps every option reachable even while cooling down.
+        for (address in smartRanked) {
+            if (address !in candidates) candidates += address
+        }
         if (server !in candidates) candidates += server
         for (alt in FALLBACK_RESOLVERS) {
             if (alt !in candidates) candidates += alt
@@ -313,6 +339,212 @@ internal class DnsForwarder(
         }
         if (closed.get()) return null
         return servfail(query, parseQuestion(query)?.questionEnd ?: query.size)
+    }
+
+    private fun refreshSmartDnsNetwork() {
+        val smart = smartDns ?: return
+        val fingerprint = smart.currentFingerprint()
+        if (fingerprint == lastNetworkFingerprint) return
+        val previous = lastNetworkFingerprint
+        lastNetworkFingerprint = fingerprint
+        // A Wi-Fi/mobile handoff changes which resolver is reachable and fast.
+        // Drop the previous network's failure state and last-working choice so
+        // the next query starts cleanly with the new network's selection.
+        if (previous != null) {
+            failedUntil.clear()
+            lastWorking = null
+            log("Smart Auto DNS: network changed — resetting tunnel DNS failure state")
+        }
+    }
+
+    private fun maybeStartSmartBenchmark() {
+        val smart = smartDns ?: return
+        if (!smart.needsBenchmark()) return
+        val fingerprint = smart.currentFingerprint()
+        val now = System.currentTimeMillis()
+        if (fingerprint == lastBenchmarkFingerprint &&
+            now - lastBenchmarkAt < BENCHMARK_RETRY_COOLDOWN_MS
+        ) {
+            return
+        }
+        if (!benchmarkRunning.compareAndSet(false, true)) return
+        lastBenchmarkFingerprint = fingerprint
+        lastBenchmarkAt = now
+        try {
+            pool.execute {
+                try {
+                    runSmartBenchmark(smart, fingerprint)
+                } catch (t: Throwable) {
+                    log("Smart Auto DNS: benchmark failed: ${t.message ?: t.javaClass.simpleName}")
+                } finally {
+                    benchmarkRunning.set(false)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            benchmarkRunning.set(false)
+        }
+    }
+
+    private fun runSmartBenchmark(smart: SmartDnsResolver, fingerprint: String) {
+        if (closed.get()) return
+        val candidates = smart.candidates()
+        if (candidates.isEmpty()) {
+            log("Smart Auto DNS: no resolver candidates available on this network")
+            return
+        }
+        log(
+            "Smart Auto DNS: benchmarking ${candidates.size} resolver(s) for this network " +
+                "with real DNS queries through the tunnel"
+        )
+        val parallel = if (timeoutMs > 8_000L) 2 else minOf(4, candidates.size)
+        val executor = Executors.newFixedThreadPool(parallel) { r ->
+            Thread(r, "smart-dns-bench").apply { isDaemon = true }
+        }
+        val measurements = ArrayList<SmartDnsResolver.Measurement>(candidates.size)
+        try {
+            val tasks = candidates.map { candidate ->
+                Callable<SmartDnsResolver.Measurement> {
+                    if (closed.get()) {
+                        SmartDnsResolver.Measurement(
+                            candidate.address, candidate.group, 0, 0, 0L, "cancelled"
+                        )
+                    } else {
+                        benchmarkCandidate(candidate)
+                    }
+                }
+            }
+            val futures = tasks.map { executor.submit(it) }
+            for (future in futures) {
+                if (closed.get()) break
+                val result = runCatching {
+                    future.get(benchmarkTaskTimeoutMs, TimeUnit.MILLISECONDS)
+                }.getOrNull()
+                if (result != null) {
+                    measurements += result
+                } else {
+                    future.cancel(true)
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+        if (closed.get() || Thread.currentThread().isInterrupted) return
+        if (smart.currentFingerprint() != fingerprint) {
+            log("Smart Auto DNS: network changed during benchmarking — discarding stale results")
+            return
+        }
+        smart.recordBenchmark(fingerprint, measurements)
+    }
+
+    private fun benchmarkCandidate(candidate: SmartDnsResolver.Candidate): SmartDnsResolver.Measurement {
+        val address = candidate.address
+        var conn: ResolverConn? = null
+        var successes = 0
+        var attempts = 0
+        val latencies = ArrayList<Long>()
+        var lastDetail = "no response"
+        val domainCount = BENCHMARK_DOMAINS.size
+        try {
+            for (domain in BENCHMARK_DOMAINS) {
+                if (closed.get() || Thread.currentThread().isInterrupted) break
+                attempts++
+                if (conn == null || conn.isClosed()) {
+                    try {
+                        conn = ResolverConn(address, benchmarkConnectTimeoutMs)
+                        conn.start()
+                    } catch (t: Throwable) {
+                        conn = null
+                        lastDetail = "connect failed: ${t.message ?: t.javaClass.simpleName}"
+                        // An unreachable resolver cannot answer any query; do not
+                        // spend another full connect timeout on the second domain.
+                        break
+                    }
+                }
+                try {
+                    val query = buildQuery(domain)
+                    val started = System.nanoTime()
+                    val sent = conn.send(query)
+                    val response = sent.future.get(benchmarkQueryTimeoutMs, TimeUnit.MILLISECONDS)
+                    val elapsedMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
+                    if (isValidAnswer(response)) {
+                        successes++
+                        latencies += elapsedMs
+                        lastDetail = "ok in $elapsedMs ms"
+                    } else {
+                        val rcode = response.getOrNull(3)?.toInt()?.and(0x0F) ?: -1
+                        lastDetail = "rcode $rcode, answers ${if (response.size >= 12) u16(response, 6) else 0}"
+                    }
+                } catch (t: Throwable) {
+                    lastDetail = when (t) {
+                        is TimeoutException -> "query timeout"
+                        is ExecutionException -> t.cause?.message ?: "query failed"
+                        else -> t.message ?: t.javaClass.simpleName
+                    }
+                    runCatching { conn?.close() }
+                    conn = null
+                }
+            }
+        } finally {
+            runCatching { conn?.close() }
+        }
+        // A connect failure stops the loop after the first attempt; count the
+        // remaining planned probes as failed attempts so reliability reflects
+        // the whole measurement instead of a single aborted try.
+        if (attempts < domainCount && successes == 0) attempts = domainCount
+        val median = if (latencies.isEmpty()) {
+            0L
+        } else {
+            val sorted = latencies.sorted()
+            if (sorted.size % 2 == 1) {
+                sorted[sorted.size / 2]
+            } else {
+                (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2L
+            }
+        }
+        log(
+            "Smart Auto DNS: ${candidate.address} [${candidate.group}] " +
+                "$successes/$attempts OK, median $median ms" +
+                if (successes == 0) " ($lastDetail)" else ""
+        )
+        return SmartDnsResolver.Measurement(
+            address = candidate.address,
+            group = candidate.group,
+            successes = successes,
+            attempts = attempts,
+            medianMs = median,
+            detail = lastDetail
+        )
+    }
+
+    private fun buildQuery(domain: String): ByteArray {
+        val labels = domain.trim('.').split('.').filter { it.isNotEmpty() }
+        var questionLen = 1 // root label
+        for (label in labels) questionLen += 1 + label.length
+        val out = ByteArray(12 + questionLen + 4)
+        val id = Random.nextInt(0, 0x10000)
+        out[0] = ((id shr 8) and 0xFF).toByte()
+        out[1] = (id and 0xFF).toByte()
+        out[2] = 0x01 // standard query, recursion desired
+        out[3] = 0x00
+        out[5] = 1 // QDCOUNT = 1
+        var off = 12
+        for (label in labels) {
+            val bytes = label.toByteArray(Charsets.US_ASCII)
+            out[off++] = bytes.size.toByte()
+            bytes.copyInto(out, off)
+            off += bytes.size
+        }
+        out[off++] = 0
+        out[off++] = 0; out[off++] = 1 // QTYPE A
+        out[off++] = 0; out[off] = 1 // QCLASS IN
+        return out
+    }
+
+    private fun isValidAnswer(response: ByteArray): Boolean {
+        if (response.size < 12) return false
+        if ((response[2].toInt() and 0x80) == 0) return false // QR must be set
+        if ((response[3].toInt() and 0x0F) != 0) return false // NOERROR only
+        return u16(response, 6) > 0 // at least one answer record
     }
 
     private fun connection(server: String, connectBudgetMs: Int): ResolverConn {
@@ -475,10 +707,13 @@ internal class DnsForwarder(
         cache.clear()
         failedUntil.clear()
         lastWorking = null
+        benchmarkRunning.set(false)
     }
 
     companion object {
         private const val RESOLVER_FAILURE_COOLDOWN_MS = 30_000L
+        private const val BENCHMARK_RETRY_COOLDOWN_MS = 60_000L
+        private val BENCHMARK_DOMAINS = listOf("example.com", "www.google.com")
         private val FALLBACK_RESOLVERS = listOf("1.1.1.1", "9.9.9.9", "8.8.8.8")
 
         fun servfail(query: ByteArray, questionEnd: Int): ByteArray {

@@ -20,6 +20,7 @@ import com.bdallnet.vpn.MainActivity
 import com.bdallnet.vpn.R
 import com.bdallnet.vpn.core.DnsttRunner
 import com.bdallnet.vpn.core.SlowDnsProbe
+import com.bdallnet.vpn.core.SmartDnsResolver
 import com.bdallnet.vpn.core.XrayRunner
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.data.ProfileRepository
@@ -123,6 +124,7 @@ class BdVpnService : VpnService() {
         private var connector: ProxyConnector? = null
         private var xray: XrayRunner? = null
         private var dnstt: DnsttRunner? = null
+        private var smartDns: SmartDnsResolver? = null
 
         private val verificationLock = Object()
         private var verificationWakeRequested = false
@@ -215,6 +217,13 @@ class BdVpnService : VpnService() {
             }
         }
 
+        fun attachSmartDns(r: SmartDnsResolver): Boolean = synchronized(lock) {
+            if (cancelled) false else {
+                smartDns = r
+                true
+            }
+        }
+
         fun attachTicker(t: Thread): Boolean = synchronized(lock) {
             if (cancelled) false else {
                 ticker = t
@@ -249,12 +258,13 @@ class BdVpnService : VpnService() {
         fun teardownAndWait(joinTimeoutMs: Long = WORKER_JOIN_TIMEOUT_MS) {
             cancel()
             val resources: Resources = synchronized(lock) {
-                val snapshot = Resources(connector, stack, tun, xray, dnstt, ticker, verifier)
+                val snapshot = Resources(connector, stack, tun, xray, dnstt, smartDns, ticker, verifier)
                 connector = null
                 stack = null
                 tun = null
                 xray = null
                 dnstt = null
+                smartDns = null
                 ticker = null
                 verifier = null
                 snapshot
@@ -267,6 +277,7 @@ class BdVpnService : VpnService() {
                 // Tun2Socks.stop() closes the VPN ParcelFileDescriptor itself.
                 runCatching { resources.stack.stop() }
             }
+            resources.smartDns?.let { runCatching { it.close() } }
             // Idempotent; guarantees the system VPN interface is released even
             // if the stack failed before it could close the descriptor.
             resources.tun?.let { runCatching { it.close() } }
@@ -285,6 +296,7 @@ class BdVpnService : VpnService() {
             val tun: ParcelFileDescriptor?,
             val xray: XrayRunner?,
             val dnstt: DnsttRunner?,
+            val smartDns: SmartDnsResolver?,
             val ticker: Thread?,
             val verifier: Thread?
         )
@@ -595,6 +607,37 @@ class BdVpnService : VpnService() {
                 throw ConnectionCancelledException()
             }
 
+            val slowDnsTunnel = profile.usesDnstt || profile.protocol == Protocol.SLOWDNS
+            // Smart Auto DNS benchmarks ordinary tunnel DNS per underlying
+            // mobile/Wi-Fi network in the background. It never changes the
+            // SlowDNS tunnel endpoint or server-side nameserver, so the
+            // SlowDNS resolver display remains owned by SlowDnsProbe.
+            val smartDns = SmartDnsResolver(
+                applicationContext,
+                { LogStore.info(it) }
+            ) { selection ->
+                if (!slowDnsTunnel) {
+                    if (selection == null) {
+                        VpnStatus.resolver.value = ""
+                        VpnStatus.resolverSource.value = ""
+                    } else {
+                        VpnStatus.resolver.value = selection.address
+                        VpnStatus.resolverSource.value =
+                            "Smart Auto DNS · ${selection.group} · ${selection.medianMs} ms"
+                    }
+                }
+            }
+            if (!s.attachSmartDns(smartDns)) {
+                runCatching { smartDns.close() }
+                throw ConnectionCancelledException()
+            }
+            if (!slowDnsTunnel) {
+                smartDns.preferredSelection(false)?.let { selection ->
+                    VpnStatus.resolver.value = selection.address
+                    VpnStatus.resolverSource.value =
+                        "Smart Auto DNS · ${selection.group} · ${selection.medianMs} ms"
+                }
+            }
             val dataPath = Tun2Socks(
                 iface,
                 MTU,
@@ -608,11 +651,12 @@ class BdVpnService : VpnService() {
                     UsageRepository.addTraffic(it, 0L)
                 },
                 { LogStore.info(it) },
-                dnsTimeoutMs = if (profile.usesDnstt || profile.protocol == Protocol.SLOWDNS) {
+                dnsTimeoutMs = if (slowDnsTunnel) {
                     DNS_TIMEOUT_SLOWDNS_MS
                 } else {
                     DNS_TIMEOUT_STANDARD_MS
-                }
+                },
+                smartDns = smartDns
             )
             if (!s.attachStack(dataPath)) {
                 runCatching { dataPath.stop() }

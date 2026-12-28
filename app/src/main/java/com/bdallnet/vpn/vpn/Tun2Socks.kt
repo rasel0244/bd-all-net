@@ -1,6 +1,7 @@
 package com.bdallnet.vpn.vpn
 
 import android.os.ParcelFileDescriptor
+import com.bdallnet.vpn.core.SmartDnsResolver
 import com.bdallnet.vpn.net.Duplex
 import com.bdallnet.vpn.net.ProxyConnector
 import java.io.FileInputStream
@@ -33,7 +34,8 @@ class Tun2Socks(
     private val onUpload: (Long) -> Unit,
     private val onDownload: (Long) -> Unit,
     private val log: (String) -> Unit,
-    dnsTimeoutMs: Long = 6_000L
+    dnsTimeoutMs: Long = 6_000L,
+    private val smartDns: SmartDnsResolver? = null
 ) {
 
     private companion object {
@@ -60,7 +62,8 @@ class Tun2Socks(
         DnsForwarder(
             opener = { host, port, connectTimeoutMs -> openStream(host, port, connectTimeoutMs) },
             log = log,
-            timeoutMs = dnsTimeoutMs
+            timeoutMs = dnsTimeoutMs,
+            smartDns = smartDns
         )
     }
 

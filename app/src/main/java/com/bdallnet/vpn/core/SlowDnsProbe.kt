@@ -1067,6 +1067,25 @@ object SlowDnsProbe {
         }
     }
 
+    /**
+     * Ordinary DNS servers supplied by the current non-VPN Android networks
+     * (SIM/carrier, Wi-Fi, Ethernet), with their source labels. Used by the
+     * Smart Auto DNS selector for the tunnel DNS forwarder; it never touches
+     * the SlowDNS tunnel resolver or server-side nameserver choice.
+     */
+    internal fun underlyingDnsServers(context: Context): List<ResolverCandidate> =
+        underlyingNetworks(context).flatMap { net ->
+            net.dnsServers.map { dns ->
+                ResolverCandidate(
+                    address = dns,
+                    source = net.source,
+                    network = net.network,
+                    networkLabel = net.label,
+                    transport = net.transport
+                )
+            }
+        }
+
     /** Register a listener invoked when the underlying network or its DNS changes. */
     fun addNetworkListener(listener: (String) -> Unit) {
         networkListeners.add(listener)

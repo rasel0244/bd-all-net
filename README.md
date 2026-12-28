@@ -98,9 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.75-release.apk`, 89,781,035 bytes,
-SHA-256 `00f90da8b5bed9e2bd2482b74adeb8a5676f42222aaeaa91528cd3a06bd7c6d3`
-(versionCode 76 / versionName 1.0.75); prior artifacts including
+`bd-all-net-1.0.76-release.apk`, 89,806,019 bytes,
+SHA-256 `c7e725b1194e9207f42172572e326450388a64f452412ab0e01cf0d2efa63377`
+(versionCode 77 / versionName 1.0.76); prior artifacts including
+`bd-all-net-v1.0.75-release.apk`,
 `bd-all-net-v1.0.73-release.apk`, `bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
@@ -113,6 +114,28 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.76 Smart Auto DNS:
+- Adds `SmartDnsResolver` for ordinary tunnel DNS. It builds per-network
+  candidates from the active non-VPN Android networks' DNS servers
+  (SIM/carrier, Wi-Fi) plus Google, Cloudflare and Quad9 public resolvers,
+  benchmarks them with genuine DNS-over-TCP queries through the active tunnel,
+  ranks consistently reliable resolvers by measured median latency, and caches
+  the per-network result (persistent cache with freshness/max-age limits).
+- `DnsForwarder` prefers the selected Smart Auto DNS resolver, falls back
+  through the ranked resolvers and existing public fallbacks, resets stale
+  failure state when the underlying network changes, and benchmarks lazily in
+  the background with bounded timeouts/cooldowns. No latency values are
+  fabricated.
+- Smart Auto DNS never modifies SlowDNS tunnel endpoints, server addresses,
+  ports, public keys or server-side nameservers, and does not change Android
+  global/Private DNS settings. The SlowDNS resolver display remains owned by
+  `SlowDnsProbe`; non-SlowDNS profiles show the selected Smart Auto DNS
+  address, group and measured median.
+- All existing protocols, services, server configurations, credentials, UI,
+  app data, package name and signing identity are preserved. No additional
+  speed improvement is claimed from earlier benchmark experiments. Real-device
+  verification on Android 9–17/ARM32/ARM64 has not been completed.
 
 v1.0.75 locked backup import/export and card title fixes:
 - Locked backups: `.bd` imports compute a SHA-256 fingerprint of the encrypted
