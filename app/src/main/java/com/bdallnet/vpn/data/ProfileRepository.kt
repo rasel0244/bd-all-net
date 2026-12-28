@@ -124,24 +124,47 @@ object ProfileRepository {
      * Append locked profiles imported from an encrypted `.bd` backup.
      *
      * New profiles get fresh unique IDs and full locked protection (lock flag,
-     * lock mode, restored original `.bd` display name and expiry). A profile
-     * already imported as locked with the same server configuration is skipped
-     * as a duplicate; its existing entry and display name are left untouched.
-     * Existing unlocked profiles never block a locked import.
+     * lock mode, restored original `.bd` display name and expiry). When the
+     * backup fingerprint is already present on a stored locked profile the
+     * whole import is skipped as already imported, before any profile is added
+     * or persisted. Legacy locked entries without a fingerprint fall back to
+     * their server-configuration identity. Existing entries, including old
+     * duplicates, are never deleted or modified, and existing unlocked
+     * profiles never block a locked import.
      */
-    fun importLockedProfiles(parsed: List<Profile>): VdnsImportOutcome {
+    @Synchronized
+    fun importLockedProfiles(
+        parsed: List<Profile>,
+        backupFingerprint: String = ""
+    ): VdnsImportOutcome {
         load()
         if (parsed.isEmpty()) return VdnsImportOutcome(added = emptyList(), duplicates = emptyList())
+        val fingerprint = backupFingerprint.trim()
+        val existingLocked = _profiles.value.filter { it.locked }
+        if (fingerprint.isNotEmpty() &&
+            existingLocked.any { it.lockBackupFingerprint == fingerprint }
+        ) {
+            return VdnsImportOutcome(
+                added = emptyList(),
+                duplicates = parsed.map { it.lockedFileLabel }
+            )
+        }
         val knownIds = _profiles.value.mapTo(mutableSetOf()) { it.id }
-        val knownLockedKeys = _profiles.value.asSequence()
-            .filter { it.locked }
+        val knownContentKeys = existingLocked.asSequence()
+            .filter { fingerprint.isEmpty() || it.lockBackupFingerprint.isBlank() }
             .map { lockedContentKey(it) }
             .toMutableSet()
+        val seenIncomingKeys = mutableSetOf<String>()
         val added = mutableListOf<Profile>()
         val duplicates = mutableListOf<String>()
         parsed.forEach { profile ->
             val key = lockedContentKey(profile)
-            if (!knownLockedKeys.add(key)) {
+            val duplicate = if (fingerprint.isEmpty()) {
+                !knownContentKeys.add(key)
+            } else {
+                knownContentKeys.contains(key) || !seenIncomingKeys.add(key)
+            }
+            if (duplicate) {
                 duplicates += profile.lockedFileLabel
                 return@forEach
             }
@@ -149,7 +172,11 @@ object ProfileRepository {
             while (!knownIds.add(newId)) {
                 newId = UUID.randomUUID().toString()
             }
-            added += profile.copy(id = newId, locked = true)
+            added += profile.copy(
+                id = newId,
+                locked = true,
+                lockBackupFingerprint = fingerprint.ifBlank { profile.lockBackupFingerprint }
+            )
         }
         if (added.isNotEmpty()) {
             val list = _profiles.value + added
@@ -172,6 +199,7 @@ object ProfileRepository {
         obj.remove("locked")
         obj.remove("lockMode")
         obj.remove("lockFileName")
+        obj.remove("lockBackupFingerprint")
         return obj.toString()
     }
 

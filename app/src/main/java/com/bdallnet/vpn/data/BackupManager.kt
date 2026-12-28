@@ -14,6 +14,7 @@ import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import java.security.MessageDigest
 import java.security.SecureRandom
 
 /** User-facing error for encrypted .bd backup export/import. */
@@ -95,6 +96,24 @@ object BackupManager {
 
     fun isBackupFileName(name: String): Boolean =
         name.lowercase(Locale.ROOT).endsWith(EXTENSION)
+
+    /**
+     * Stable identity of an encrypted `.bd` backup derived from its exact file
+     * bytes. The same backup file always produces the same fingerprint in both
+     * Password Only Lock and Hardware ID Lock modes; a separately exported
+     * backup file (fresh salt/nonce) produces a different fingerprint even when
+     * its display name matches.
+     */
+    fun fingerprint(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val out = StringBuilder(digest.size * 2)
+        digest.forEach { b ->
+            val value = b.toInt() and 0xFF
+            out.append("0123456789abcdef"[value ushr 4])
+            out.append("0123456789abcdef"[value and 0x0F])
+        }
+        return out.toString()
+    }
 
     fun displayName(context: Context, uri: Uri): String {
         val queried = runCatching {

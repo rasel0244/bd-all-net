@@ -180,7 +180,9 @@ data class Profile(
     /** Backup security mode that imported this locked profile (if known). */
     val lockMode: String = "",
     /** Original encrypted `.bd` file name; the only label shown for locked entries. */
-    val lockFileName: String = ""
+    val lockFileName: String = "",
+    /** SHA-256 fingerprint of the encrypted `.bd` backup that imported this entry. */
+    val lockBackupFingerprint: String = ""
 ) {
     val address: String get() = server.trim()
 
@@ -243,6 +245,9 @@ data class Profile(
         put("locked", locked)
         put("lockMode", lockMode)
         put("lockFileName", lockFileName)
+        if (lockBackupFingerprint.isNotBlank()) {
+            put("lockBackupFingerprint", lockBackupFingerprint)
+        }
     }
 
     companion object {
@@ -279,7 +284,8 @@ data class Profile(
             remark = o.optString("remark"),
             locked = o.optBoolean("locked", false),
             lockMode = o.optString("lockMode"),
-            lockFileName = o.optString("lockFileName")
+            lockFileName = o.optString("lockFileName"),
+            lockBackupFingerprint = o.optString("lockBackupFingerprint")
         )
         }
     }

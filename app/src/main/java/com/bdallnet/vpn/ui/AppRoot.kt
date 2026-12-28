@@ -61,6 +61,7 @@ import com.bdallnet.vpn.BuildConfig
 import com.bdallnet.vpn.data.BackupException
 import com.bdallnet.vpn.data.BackupManager
 import com.bdallnet.vpn.data.BackupSecurityMode
+import com.bdallnet.vpn.data.DailyTelegramPopupStore
 import com.bdallnet.vpn.data.ExportPreferencesStore
 import com.bdallnet.vpn.data.LinkImporter
 import com.bdallnet.vpn.data.LogStore
@@ -81,6 +82,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 @Composable
 fun AppRoot(
@@ -140,6 +142,14 @@ fun AppRoot(
             }
         }
     }
+    var showDailyTelegramPopup by remember { mutableStateOf(false) }
+    LaunchedEffect(lifecycleOwner, context) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (DailyTelegramPopupStore.shouldShowAndMarkShown(context)) {
+                showDailyTelegramPopup = true
+            }
+        }
+    }
     var importing by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var importNotice by remember { mutableStateOf<ImportNotice?>(null) }
@@ -186,6 +196,7 @@ fun AppRoot(
                             .substringAfterLast('/')
                             .ifBlank { "backup.bd" }
                         val bytes = BackupManager.readBytes(context, uri)
+                        val backupFingerprint = BackupManager.fingerprint(bytes)
                         val backup = BackupManager.decrypt(bytes, password, HardwareId.raw(context))
                         if (backup.profiles.isEmpty()) {
                             throw BackupException("This backup does not contain any server profiles.")
@@ -204,7 +215,10 @@ fun AppRoot(
                                 lockFileName = restoredFileName
                             )
                         }
-                        val outcome = ProfileRepository.importLockedProfiles(prepared)
+                        val outcome = ProfileRepository.importLockedProfiles(
+                            prepared,
+                            backupFingerprint
+                        )
                         val backupActive = backup.activeId
                         if (ProfileRepository.activeId.value == null &&
                             backupActive != null &&
@@ -443,6 +457,10 @@ fun AppRoot(
             }
         )
     }
+
+    if (showDailyTelegramPopup) {
+        DailyTelegramJoinPopup(onDismiss = { showDailyTelegramPopup = false })
+    }
 }
 
 private const val CONNECTED_POPUP_VISIBLE_MS = 2000L
@@ -535,27 +553,51 @@ const val TELEGRAM_URL = "https://t.me/TrickbuzzRaselBD/254"
 private const val TELEGRAM_PACKAGE = "org.telegram.messenger"
 
 /**
+ * Validates a Telegram channel URL before launching any external activity.
+ * Missing, malformed or non-web URLs are rejected safely.
+ */
+internal fun safeTelegramUri(url: String = TELEGRAM_URL): Uri? {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty()) return null
+    val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase(Locale.ROOT)
+    if (scheme != "https" && scheme != "http") return null
+    val host = uri.host?.trim()?.lowercase(Locale.ROOT)
+    if (host.isNullOrEmpty()) return null
+    return uri
+}
+
+/**
  * Opens the official BD All Net Telegram channel directly in the Android
  * Telegram app when installed, otherwise falls back to the default browser.
+ * Returns false without throwing when the URL is invalid or no handler exists.
  */
-internal fun openTelegramChannel(context: Context) {
-    val uri = Uri.parse(TELEGRAM_URL)
+internal fun openTelegramChannel(context: Context): Boolean {
+    val uri = safeTelegramUri()
+    if (uri == null) {
+        LogStore.warn("Telegram channel URL is missing or invalid")
+        return false
+    }
     val telegramIntent = Intent(Intent.ACTION_VIEW, uri).apply {
         setPackage(TELEGRAM_PACKAGE)
     }
     try {
         context.startActivity(telegramIntent)
-        return
+        return true
     } catch (_: ActivityNotFoundException) {
         // Telegram is not installed: fall through to the browser.
     } catch (t: Throwable) {
         LogStore.warn("Could not open Telegram app: ${t.message}")
     }
-    runCatching {
+    return runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, uri))
-    }.onFailure { t ->
-        LogStore.warn("Could not open Telegram link: ${t.message}")
-    }
+    }.fold(
+        onSuccess = { true },
+        onFailure = { t ->
+            LogStore.warn("Could not open Telegram link: ${t.message}")
+            false
+        }
+    )
 }
 
 private fun backupImportNotice(
@@ -572,6 +614,11 @@ private fun backupImportNotice(
             )
             added > 0 -> ImportNotice(
                 "Restored $added locked server${if (added == 1) "" else "s"} from encrypted .bd backup.",
+                false
+            )
+            duplicates > 0 -> ImportNotice(
+                "Already Imported: this encrypted .bd backup is already on this device; " +
+                    "no new server was added.",
                 false
             )
             else -> ImportNotice(

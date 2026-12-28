@@ -114,6 +114,21 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
 
+v1.0.73 locked backup duplicate detection and daily Telegram join popup:
+- Locked backups: `.bd` imports now compute a SHA-256 fingerprint of the
+  encrypted backup bytes. Re-importing the same Password Only Lock or
+  Hardware ID Lock backup is skipped with an "Already Imported" notice;
+  different backup contents remain importable even with the same filename,
+  and existing profiles/data are never deleted or modified.
+- Daily Telegram join popup: a premium clean Bengali popup opens once per
+  local calendar day with the approved design and text, remembers the last
+  shown date across restarts, resets on the next local day, opens
+  `https://t.me/TrickbuzzRaselBD/254` from the Join button, and dismisses via
+  "পরে করব" or close/back/outside tap without blocking normal app usage.
+- Keeps v1.0.72 VLESS standard/ML-KEM/TLS compatibility and Export Config
+  preferences; all existing VPN/protocol/server/backup features, package name,
+  signing identity and user data are unchanged.
+
 v1.0.72 VLESS compatibility and Export Config preferences:
 - VLESS: standard `encryption=none` profiles now import, save and validate
   with or without TLS; server-supplied ML-KEM values (`mlkem768x25519plus…`)
