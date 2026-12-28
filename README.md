@@ -98,10 +98,10 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-v1.0.72-release.apk`, 89,756,271 bytes,
-SHA-256 `ea8e8b4f90891ef132d3d0d725b73696553ad1842eb2026ba648de4b677a55f2`
-(versionCode 73 / versionName 1.0.72); prior artifacts including
-`bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
+`bd-all-net-1.0.73-release.apk`, 89,779,891 bytes,
+SHA-256 `d661a3ddf83121da0e493bbc19b95861b0c1a2d9fdd4e81f32648ac14c4fe837`
+(versionCode 74 / versionName 1.0.73); prior artifacts including
+`bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
 `bd-all-net-v1.0.61-release.apk`, `bd-all-net-v1.0.60-release.apk`,
 `bd-all-net-v1.0.59-release.apk`, `bd-all-net-v1.0.58-release.apk`,
