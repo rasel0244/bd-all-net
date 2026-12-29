@@ -127,6 +127,30 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
 
+v1.0.87 VLESS `.vdns` nested TLS/WS import + DNS-path verification release:
+- `.vdns`/JSON import now accepts nested V2Ray/Xray outbounds JSON as well as
+  flat profiles: `outbounds[].protocol`, `settings.vnext[].address/port/users`
+  (or Trojan `servers`), `streamSettings.network/security`,
+  `tlsSettings.serverName/fingerprint/alpn/allowInsecure` (ALPN array or
+  string) and `wsSettings.path/headers.Host` (plus `host`). Unsupported
+  outbounds such as `freedom`/`blackhole` are skipped; flat import and
+  validation remain unchanged. Missing fingerprint stays blank and is omitted
+  from Xray config (never defaulted to `chrome`); imported WS Host is kept
+  explicitly and falls back to SNI when absent.
+- Multiplex is now OFF by default for every profile (including legacy
+  profiles without the field and imported nested configs); it is emitted only
+  when explicitly enabled. Allow Insecure remains OFF by default.
+- Initial and periodic tunnel verification now also requires a real DNS A
+  lookup through the active TUN DnsForwarder resolver path (same failover as
+  TUN UDP/53), so an HTTP probe passing via Xray's remote hostname resolution
+  can no longer show a false CONNECTED state when DNS fails. Existing healthy
+  tunnel verification interval and auto-reconnect thresholds are unchanged.
+- Verification: `VlessDnsHarness` 75/0 PASS, existing host harnesses 148/0 +
+  ReconnectPolicyHarness 51/0 + BenchHarness rc=0 + Phase6Harness rc=0,
+  compileReleaseKotlin/lintRelease/testReleaseUnitTest/assembleRelease PASS,
+  signed APK v2 signature certificate unchanged. Real-device/ADB and live VPS
+  testing remain NOT TESTED (no device/VPS access).
+
 v1.0.86 latest-release metadata fix (2026-12-29, no app code/APK change):
 - Root cause of "published v1.0.86 but app reports v1.0.85": the v1.0.86
   release was published non-draft/non-prerelease, and its attached

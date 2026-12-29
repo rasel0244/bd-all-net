@@ -197,16 +197,15 @@ data class Profile(
     val allowInsecure: Boolean = false,
     /**
      * Explicit Xray multiplex setting for VLESS/VMess.
-     * null means "legacy behavior" (enabled unless auto-disabled for this
-     * server) so profiles saved before v1.0.86 are unchanged; new profiles
-     * store false (OFF).
+     * null means the profile predates the control; multiplex is OFF unless
+     * the profile explicitly enables it.
      */
     val multiplex: Boolean? = null
 ) {
     val address: String get() = server.trim()
 
-    /** Effective multiplex state for VLESS/VMess; legacy null keeps ON. */
-    fun resolvedMultiplex(): Boolean = multiplex ?: true
+    /** Effective multiplex state for VLESS/VMess; OFF unless explicitly enabled. */
+    fun resolvedMultiplex(): Boolean = multiplex ?: false
 
     /** Safe visible backup-file label for a locked entry (never a server name). */
     val lockedFileLabel: String

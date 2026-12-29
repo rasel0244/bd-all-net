@@ -241,6 +241,16 @@ class BdVpnService : VpnService() {
 
         fun stackHealthy(): Boolean = synchronized(lock) { stack?.isHealthy() ?: true }
 
+        /** Real DNS lookup through the active TUN data-path forwarder. */
+        fun verifyDns(
+            timeoutMs: Long,
+            domain: String = "connectivitycheck.gstatic.com"
+        ): Tun2Socks.DnsVerification {
+            val current = synchronized(lock) { if (cancelled) null else stack }
+                ?: return Tun2Socks.DnsVerification(false, "Tunnel data path is not available")
+            return current.verifyDns(timeoutMs = timeoutMs, domain = domain)
+        }
+
         /**
          * Returns a concrete reason when the established tunnel is genuinely
          * gone (TUN data path thread stopped, or the real Xray / SlowDNS
@@ -917,7 +927,21 @@ class BdVpnService : VpnService() {
             } else {
                 INITIAL_VERIFY_TIMEOUT_STANDARD_MS
             }
-            val initial = ConnectivityChecker.check(built, initialTimeout, probes = 1) {
+            val dnsTimeout = if (slowDnsTunnel) {
+                DNS_TIMEOUT_SLOWDNS_MS
+            } else {
+                DNS_TIMEOUT_STANDARD_MS
+            }
+            val initial = ConnectivityChecker.checkTunnel(
+                connector = built,
+                dnsTimeoutMs = dnsTimeout,
+                dnsProbe = { timeout ->
+                    val dns = dataPath.verifyDns(timeoutMs = timeout)
+                    ConnectivityChecker.DnsCheck(dns.ok, dns.detail)
+                },
+                overallTimeoutMs = initialTimeout,
+                probes = 1
+            ) {
                 s.cancelled || session !== s || VpnStatus.phase.value != VpnPhase.CONNECTING
             }
             s.token.throwIfCancelled()
@@ -1494,7 +1518,22 @@ class BdVpnService : VpnService() {
                     ) {
                         VpnStatus.connectivity.value = ConnectivityState.CHECKING
                     }
-                    val result = ConnectivityChecker.check(connector, probeTimeout) {
+                    val dnsTimeout = if (s.profile.usesDnstt ||
+                        s.profile.protocol == Protocol.SLOWDNS
+                    ) {
+                        DNS_TIMEOUT_SLOWDNS_MS
+                    } else {
+                        DNS_TIMEOUT_STANDARD_MS
+                    }
+                    val result = ConnectivityChecker.checkTunnel(
+                        connector = connector,
+                        dnsTimeoutMs = dnsTimeout,
+                        dnsProbe = { timeout ->
+                            val dns = s.verifyDns(timeoutMs = timeout)
+                            ConnectivityChecker.DnsCheck(dns.ok, dns.detail)
+                        },
+                        overallTimeoutMs = probeTimeout
+                    ) {
                         s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED
                     }
                     if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
@@ -1613,8 +1652,8 @@ class BdVpnService : VpnService() {
     private fun useXrayMultiplex(profile: Profile): Boolean {
         if (profile.protocol != Protocol.VLESS && profile.protocol != Protocol.VMESS) return false
         if (xrayMultiplexDisabledKey == profileKey(profile)) return false
-        // null = legacy profile saved before explicit multiplex control: keep
-        // the previous ON-by-default behavior unless auto-disabled above.
+        // Multiplex stays OFF unless this profile explicitly enabled it;
+        // profiles saved before the control was added also resolve to OFF.
         return profile.resolvedMultiplex()
     }
 

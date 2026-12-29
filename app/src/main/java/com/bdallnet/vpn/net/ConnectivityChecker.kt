@@ -156,6 +156,46 @@ object ConnectivityChecker {
         val failure: String = ""
     )
 
+    data class DnsCheck(val ok: Boolean, val detail: String)
+
+    /**
+     * End-to-end tunnel verification: the normal HTTP/TCP check through the
+     * connector must succeed AND a real DNS lookup through the tunnel data
+     * path must resolve. The HTTP probe alone can pass when Xray resolves a
+     * hostname remotely while the local TUN DNS path is broken, which would
+     * otherwise show a false CONNECTED state.
+     */
+    fun checkTunnel(
+        connector: ProxyConnector,
+        dnsTimeoutMs: Long,
+        dnsProbe: (Long) -> DnsCheck,
+        overallTimeoutMs: Long = 20_000,
+        probes: Int = 3,
+        isCancelled: () -> Boolean = { false }
+    ): Result {
+        val result = check(connector, overallTimeoutMs, probes, isCancelled)
+        if (!result.online || isCancelled()) return result
+        val dns = try {
+            dnsProbe(dnsTimeoutMs.coerceAtLeast(1_500L))
+        } catch (t: Throwable) {
+            DnsCheck(false, "DNS verification error: ${t.message ?: t.javaClass.simpleName}")
+        }
+        if (isCancelled()) {
+            return Result(
+                online = false,
+                detail = "Connectivity check cancelled",
+                attempts = result.attempts
+            )
+        }
+        if (dns.ok) return result
+        return Result(
+            online = false,
+            latencyMs = result.latencyMs,
+            detail = "DNS resolution failed through tunnel — ${dns.detail}",
+            attempts = result.attempts + dns.detail
+        )
+    }
+
     /**
      * Try the configured endpoints in order until one answers with the
      * expected status. [overallTimeoutMs] bounds the total time spent across

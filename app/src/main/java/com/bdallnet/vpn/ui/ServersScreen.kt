@@ -1360,16 +1360,16 @@ private fun AdvancedTlsFields(
         Column(Modifier.weight(1f)) {
             Text("Multiplexing", fontSize = 14.sp, color = BdColors.Ink)
             Text(
-                "OFF by default for new profiles. ON pools multiple logical streams over one connection.",
+                "OFF by default. ON pools multiple logical streams over one connection.",
                 fontSize = 12.sp,
                 color = BdColors.InkSoft
             )
         }
         Spacer(Modifier.width(10.dp))
         Switch(
-            // Legacy profiles saved before this control had multiplex ON by
-            // default; keep that behavior unless the switch is edited.
-            checked = draft.multiplex ?: true,
+            // Multiplex stays OFF unless this profile explicitly enables it;
+            // legacy profiles without the field also resolve to OFF.
+            checked = draft.multiplex ?: false,
             onCheckedChange = { checked -> update { copy(multiplex = checked) } }
         )
     }

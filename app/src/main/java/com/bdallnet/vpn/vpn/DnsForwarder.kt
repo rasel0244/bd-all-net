@@ -17,6 +17,7 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.Locale
 import kotlin.random.Random
 
 /**
@@ -38,6 +39,9 @@ internal class DnsForwarder(
     private val timeoutMs: Long,
     private val smartDns: SmartDnsResolver? = null
 ) {
+    /** Result of a real DNS lookup through the same tunnel resolver path. */
+    data class ProbeResult(val ok: Boolean, val detail: String, val latencyMs: Long = 0L)
+
     private data class CacheEntry(val response: ByteArray, val expiresAt: Long)
     private data class Question(
         val name: String,
@@ -299,8 +303,67 @@ internal class DnsForwarder(
         }
     }
 
-    private fun resolve(server: String, query: ByteArray): ByteArray? {
-        val total = timeoutMs.coerceAtLeast(1500)
+    /**
+     * Run one fresh DNS A lookup through the exact resolver failover path used
+     * for TUN UDP/53 queries (bypassing the cache). Used by tunnel
+     * verification so a broken local DNS path cannot hide behind Xray's
+     * remote hostname resolution and produce a false CONNECTED state.
+     */
+    fun probe(
+        server: String,
+        domain: String = "connectivitycheck.gstatic.com",
+        timeoutMs: Long = this.timeoutMs
+    ): ProbeResult {
+        if (closed.get()) return ProbeResult(false, "DNS forwarder is closed")
+        val clean = domain.trim().trimEnd('.').lowercase(Locale.ROOT)
+        if (clean.isEmpty()) return ProbeResult(false, "DNS probe domain is empty")
+        val started = System.currentTimeMillis()
+        val query = buildQuery(clean)
+        val response = try {
+            resolve(server, query, timeoutMs)
+        } catch (t: Throwable) {
+            val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+            return ProbeResult(
+                false,
+                "DNS lookup for $clean threw ${t.message ?: t.javaClass.simpleName} after $elapsed ms",
+                elapsed
+            )
+        }
+        val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+        if (response == null) {
+            return ProbeResult(false, "DNS lookup for $clean returned no response after $elapsed ms", elapsed)
+        }
+        if (response.size < 12) {
+            return ProbeResult(false, "DNS lookup for $clean returned a short response", elapsed)
+        }
+        val rcode = response[3].toInt() and 0x0F
+        if (!isValidAnswer(response)) {
+            val answers = if (response.size >= 12) u16(response, 6) else 0
+            val reason = when (rcode) {
+                2 -> "SERVFAIL"
+                3 -> "NXDOMAIN"
+                5 -> "REFUSED"
+                else -> "RCODE $rcode"
+            }
+            return ProbeResult(
+                false,
+                "DNS lookup for $clean failed through tunnel ($reason, answers=$answers) after $elapsed ms",
+                elapsed
+            )
+        }
+        return ProbeResult(
+            true,
+            "DNS lookup for $clean resolved through tunnel in $elapsed ms",
+            elapsed
+        )
+    }
+
+    private fun resolve(
+        server: String,
+        query: ByteArray,
+        timeoutOverrideMs: Long? = null
+    ): ByteArray? {
+        val total = (timeoutOverrideMs ?: timeoutMs).coerceAtLeast(1500L)
         val deadline = System.currentTimeMillis() + total
         refreshSmartDnsNetwork()
         val smart = smartDns

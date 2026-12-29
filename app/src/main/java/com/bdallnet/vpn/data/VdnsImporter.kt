@@ -184,6 +184,25 @@ object VdnsImporter {
 
     private fun collectProfileObjects(root: Any): List<JSONObject> {
         val result = mutableListOf<JSONObject>()
+        fun supportedProtocol(name: String): Boolean = when (name.uppercase(Locale.ROOT)) {
+            "VLESS", "VMESS", "TROJAN", "SSH", "SLOWDNS", "DNSTT" -> true
+            else -> false
+        }
+        fun addOutbounds(array: JSONArray, strict: Boolean) {
+            for (i in 0 until array.length()) {
+                val item = array.opt(i) as? JSONObject ?: continue
+                val protocol = item.str("protocol")
+                if (protocol.isNotBlank()) {
+                    if (supportedProtocol(protocol)) {
+                        result += item
+                    } else if (!strict) {
+                        result += item
+                    }
+                } else {
+                    item.optJSONArray("outbounds")?.let { addOutbounds(it, false) }
+                }
+            }
+        }
         fun addArray(array: JSONArray) {
             for (i in 0 until array.length()) {
                 val item = array.opt(i)
@@ -193,6 +212,8 @@ object VdnsImporter {
                             result += item
                         } else if (item.str("_notice").isBlank() && item.has("name")) {
                             throw VdnsException("Entry #${i + 1} has no protocol.")
+                        } else {
+                            item.optJSONArray("outbounds")?.let { addOutbounds(it, true) }
                         }
                     }
                     null, JSONObject.NULL -> Unit
@@ -204,8 +225,11 @@ object VdnsImporter {
             is JSONArray -> addArray(root)
             is JSONObject -> {
                 val nested = root.optJSONArray("profiles") ?: root.optJSONArray("servers")
+                val outbounds = root.optJSONArray("outbounds")
                 if (nested != null) {
                     addArray(nested)
+                } else if (outbounds != null) {
+                    addOutbounds(outbounds, true)
                 } else if (root.str("protocol").isNotBlank()) {
                     result += root
                 }
@@ -226,19 +250,85 @@ object VdnsImporter {
             else -> throw VdnsException("unsupported protocol '$rawProtocol'")
         }
 
-        val name = o.str("name")
-        if (name.isBlank()) throw VdnsException("missing profile name")
+        // Both the flat app .vdns shape (serverAddress/serverPort/uuid/tls/...)
+        // and nested V2Ray/Xray JSON (outbounds[].settings.vnext/streamSettings
+        // with tlsSettings/wsSettings) are accepted. Nested values are only
+        // fallbacks; flat fields keep priority for backward compatibility.
+        val stream = o.optJSONObject("streamSettings")
+        val tlsSettings = o.optJSONObject("tlsSettings")
+            ?: stream?.optJSONObject("tlsSettings")
+        val wsSettings = o.optJSONObject("wsSettings")
+            ?: stream?.optJSONObject("wsSettings")
+        val wsHeaders = wsSettings?.optJSONObject("headers")
+            ?: o.optJSONObject("headers")
+            ?: o.optJSONObject("wsHeaders")
+        val settings = o.optJSONObject("settings")
+        val vnext = settings?.optJSONArray("vnext")?.optJSONObject(0)
+            ?: o.optJSONArray("vnext")?.optJSONObject(0)
+        val users = vnext?.optJSONArray("users")?.optJSONObject(0)
+        val servers = settings?.optJSONArray("servers")?.optJSONObject(0)
+            ?: o.optJSONArray("servers")?.optJSONObject(0)
+        val isOutboundShape = stream != null || settings != null || vnext != null || servers != null
 
-        val server = o.str("serverAddress")
+        val explicitName = firstNonBlank(
+            o.str("name"),
+            o.str("remarks"),
+            o.str("remark"),
+            o.str("ps"),
+            o.str("tag").takeUnless {
+                it.equals("proxy", ignoreCase = true) ||
+                    it.equals("direct", ignoreCase = true) ||
+                    it.equals("block", ignoreCase = true)
+            }.orEmpty()
+        )
+        if (explicitName.isBlank() && !isOutboundShape) {
+            throw VdnsException("missing profile name")
+        }
+
+        val server = firstNonBlank(
+            o.str("serverAddress"),
+            o.str("server"),
+            o.str("address"),
+            vnext?.str("address").orEmpty(),
+            servers?.str("address").orEmpty(),
+            settings?.str("address").orEmpty()
+        )
         if (server.isBlank()) throw VdnsException("missing server address")
         if (server.any { it.isWhitespace() }) throw VdnsException("server address contains spaces")
+        val name = explicitName.ifBlank { "${protocol.label} $server" }
 
-        val port = o.int("serverPort", protocol.defaultPort)
+        val port = when {
+            o.has("serverPort") && !o.isNull("serverPort") ->
+                o.int("serverPort", protocol.defaultPort)
+            o.has("port") && !o.isNull("port") ->
+                o.int("port", protocol.defaultPort)
+            vnext != null && vnext.has("port") && !vnext.isNull("port") ->
+                vnext.int("port", protocol.defaultPort)
+            servers != null && servers.has("port") && !servers.isNull("port") ->
+                servers.int("port", protocol.defaultPort)
+            settings != null && settings.has("port") && !settings.isNull("port") ->
+                settings.int("port", protocol.defaultPort)
+            else -> protocol.defaultPort
+        }
         if (port !in 1..65535) throw VdnsException("invalid server port $port")
 
-        val uuid = o.str("uuid")
-        val username = o.str("username")
-        val password = o.str("password")
+        val uuid = firstNonBlank(
+            o.str("uuid"),
+            users?.str("id").orEmpty(),
+            users?.str("uuid").orEmpty(),
+            settings?.str("id").orEmpty(),
+            servers?.str("id").orEmpty()
+        )
+        val username = firstNonBlank(
+            o.str("username"),
+            settings?.str("username").orEmpty()
+        )
+        val password = firstNonBlank(
+            o.str("password"),
+            settings?.str("password").orEmpty(),
+            servers?.str("password").orEmpty(),
+            users?.str("password").orEmpty()
+        )
         when (protocol) {
             Protocol.VLESS, Protocol.VMESS -> {
                 if (!UUID_REGEX.matches(uuid)) throw VdnsException("invalid or missing UUID")
@@ -254,15 +344,38 @@ object VdnsImporter {
             }
         }
 
-        val alterId = if (protocol == Protocol.VMESS) o.int("alterId", 0) else 0
+        val alterId = if (protocol == Protocol.VMESS) {
+            when {
+                o.has("alterId") && !o.isNull("alterId") -> o.int("alterId", 0)
+                users != null && users.has("alterId") && !users.isNull("alterId") ->
+                    users.int("alterId", 0)
+                else -> 0
+            }
+        } else 0
         if (alterId !in 0..65535) throw VdnsException("invalid alterId $alterId")
 
+        val network = firstNonBlank(
+            o.str("network"),
+            stream?.str("network").orEmpty(),
+            o.str("type")
+        ).uppercase(Locale.ROOT).ifBlank { "TCP" }
+        val explicitWsPath = firstNonBlank(
+            o.str("wsPath"),
+            wsSettings?.str("path").orEmpty(),
+            o.str("path")
+        )
+        val explicitWsHost = firstNonBlank(
+            o.str("wsHost"),
+            wsSettings?.str("host").orEmpty(),
+            wsHeaders?.str("Host").orEmpty(),
+            wsHeaders?.str("host").orEmpty(),
+            o.str("host")
+        )
         var wsPath = ""
         if (protocol.usesXray) {
-            val network = o.str("network").uppercase(Locale.ROOT).ifBlank { "TCP" }
             when (network) {
                 "WS" -> {
-                    wsPath = o.str("wsPath")
+                    wsPath = explicitWsPath
                     if (wsPath.isBlank()) throw VdnsException("missing WebSocket path")
                     if (!wsPath.startsWith("/")) throw VdnsException("WebSocket path must start with '/'")
                 }
@@ -271,29 +384,64 @@ object VdnsImporter {
             }
         }
 
-        val tls = o.bool("tls", false)
-        val sni = o.str("sni")
+        val flatTlsPresent = o.has("tls") && !o.isNull("tls")
+        val securityFlat = o.str("security")
+        val securityStream = stream?.str("security").orEmpty()
+        val tls = when {
+            flatTlsPresent -> o.bool("tls", false)
+            securityStream.isNotBlank() -> securityStream.equals("tls", ignoreCase = true)
+            protocol != Protocol.VMESS && securityFlat.equals("tls", ignoreCase = true) -> true
+            tlsSettings != null && !securityFlat.equals("none", ignoreCase = true) -> true
+            else -> false
+        }
+        val sni = firstNonBlank(
+            o.str("sni"),
+            o.str("serverName"),
+            tlsSettings?.str("serverName").orEmpty(),
+            tlsSettings?.str("sni").orEmpty()
+        )
         if (protocol.usesXray && tls && sni.isBlank()) {
             throw VdnsException("TLS requires an SNI server name")
         }
         val fingerprint = Profile.normalizeTlsFingerprint(
-            o.str("tlsFingerprint").ifBlank { o.str("fp") }
+            firstNonBlank(
+                o.str("tlsFingerprint"),
+                o.str("fp"),
+                o.str("fingerprint"),
+                tlsSettings?.str("fingerprint").orEmpty(),
+                tlsSettings?.str("fp").orEmpty()
+            )
         )
         if (!Profile.tlsFingerprintSupported(fingerprint)) {
             throw VdnsException("unsupported TLS fingerprint '$fingerprint'")
         }
-        val alpn = Profile.normalizeAlpn(o.str("alpn"))
+        val alpn = Profile.normalizeAlpn(
+            firstNonBlank(
+                alpnValue(o, "alpn"),
+                alpnValue(tlsSettings, "alpn")
+            )
+        )
         if (!Profile.alpnSupported(alpn)) {
             throw VdnsException("unsupported ALPN '$alpn' (supported: http/1.1, h2, h2,http/1.1)")
         }
-        val allowInsecure = o.bool("allowInsecure", false) || o.bool("insecure", false)
-        val multiplex = if (o.has("multiplex") && !o.isNull("multiplex")) {
-            Profile.parseOptionalBoolean(o.opt("multiplex"))
-        } else {
-            null
+        val allowInsecure = o.bool("allowInsecure", false) ||
+            o.bool("insecure", false) ||
+            (tlsSettings?.bool("allowInsecure", false) == true) ||
+            (tlsSettings?.bool("insecure", false) == true)
+        val muxObject = o.optJSONObject("mux") ?: settings?.optJSONObject("mux")
+        val multiplex = when {
+            o.has("multiplex") && !o.isNull("multiplex") ->
+                Profile.parseOptionalBoolean(o.opt("multiplex"))
+            muxObject != null && muxObject.has("enabled") && !muxObject.isNull("enabled") ->
+                Profile.parseOptionalBoolean(muxObject.opt("enabled"))
+            else -> null
         }
         val vmessSecurity = if (protocol == Protocol.VMESS) {
-            val parsedSecurity = o.str("security").lowercase(Locale.ROOT).ifBlank { "auto" }
+            val parsedSecurity = firstNonBlank(
+                o.str("security"),
+                users?.str("security").orEmpty(),
+                settings?.str("security").orEmpty()
+            ).lowercase(Locale.ROOT).ifBlank { "auto" }
             if (parsedSecurity !in VMESS_SECURITY) {
                 throw VdnsException("unsupported VMess security '$parsedSecurity'")
             }
@@ -377,7 +525,12 @@ object VdnsImporter {
         }
 
         val vlessEncryption = if (protocol == Protocol.VLESS) {
-            o.str("encryption").ifBlank { o.str("vlessEncryption") }.ifBlank { "none" }
+            firstNonBlank(
+                o.str("encryption"),
+                o.str("vlessEncryption"),
+                users?.str("encryption").orEmpty(),
+                settings?.str("encryption").orEmpty()
+            ).ifBlank { "none" }
         } else "none"
 
         return Profile(
@@ -392,7 +545,7 @@ object VdnsImporter {
             security = if (tls) "tls" else "none",
             sni = sni,
             wsPath = wsPath,
-            wsHost = sni,
+            wsHost = explicitWsHost.ifBlank { sni },
             tlsFingerprint = fingerprint,
             alpn = alpn,
             allowInsecure = allowInsecure,
@@ -409,6 +562,26 @@ object VdnsImporter {
             expiresAt = expiresAt,
             remark = "Imported from $fileName"
         )
+    }
+
+    private fun firstNonBlank(vararg values: String): String =
+        values.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+
+    private fun alpnValue(obj: JSONObject?, key: String): String {
+        if (obj == null) return ""
+        val value = obj.opt(key) ?: return ""
+        if (value == JSONObject.NULL) return ""
+        if (value is JSONArray) {
+            val items = ArrayList<String>(value.length())
+            for (i in 0 until value.length()) {
+                val item = value.opt(i)
+                if (item == null || item == JSONObject.NULL) continue
+                val text = item.toString().trim()
+                if (text.isNotEmpty()) items += text
+            }
+            return items.joinToString(",")
+        }
+        return value.toString().trim()
     }
 
     private fun JSONObject.str(key: String): String {
@@ -474,7 +647,7 @@ object VdnsImporter {
         Profile.normalizeTlsFingerprint(profile.tlsFingerprint),
         Profile.normalizeAlpn(profile.alpn),
         profile.allowInsecure.toString(),
-        (profile.multiplex?.toString() ?: "legacy"),
+        profile.resolvedMultiplex().toString(),
         profile.alterId.toString(),
         profile.dnsDomain.trim().trimEnd('.').lowercase(Locale.ROOT),
         SlowDnsSupport.normalizePubkey(profile.publicKey).lowercase(Locale.ROOT),

@@ -24,7 +24,7 @@ class XrayRunner(private val context: Context) {
         profile: Profile,
         endpointHost: String? = null,
         endpointPort: Int? = null,
-        multiplex: Boolean = true
+        multiplex: Boolean = false
     ): Int {
         val binary = NativeCores.xrayPath(context)
             ?: throw IllegalStateException("Xray core is missing from this build")
@@ -106,7 +106,7 @@ class XrayRunner(private val context: Context) {
         socksPort: Int,
         endpointHost: String? = null,
         endpointPort: Int? = null,
-        multiplex: Boolean = true
+        multiplex: Boolean = false
     ): JSONObject {
         val targetHost = profile.server.trim()
         val host = endpointHost?.trim()?.takeIf { it.isNotBlank() } ?: targetHost

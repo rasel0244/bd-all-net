@@ -216,7 +216,7 @@ object ProfileRepository {
         Profile.normalizeTlsFingerprint(profile.tlsFingerprint),
         Profile.normalizeAlpn(profile.alpn),
         profile.allowInsecure.toString(),
-        (profile.multiplex?.toString() ?: "legacy"),
+        profile.resolvedMultiplex().toString(),
         profile.alterId.toString(),
         profile.vmessSecurity.trim().lowercase(Locale.ROOT),
         profile.dnsDomain.trim().trimEnd('.').lowercase(Locale.ROOT),

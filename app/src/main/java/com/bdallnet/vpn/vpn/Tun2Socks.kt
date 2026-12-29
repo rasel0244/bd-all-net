@@ -136,6 +136,33 @@ class Tun2Socks(
     fun isHealthy(): Boolean =
         running.get() && reader?.isAlive == true && timer?.isAlive == true
 
+    data class DnsVerification(val ok: Boolean, val detail: String)
+
+    /**
+     * Verify the TUN DNS forwarding path end-to-end by issuing one real DNS A
+     * lookup through the same [DnsForwarder] that serves TUN UDP/53 queries.
+     * This catches local DNS failures (e.g. ERR_NAME_NOT_RESOLVED) even when
+     * Xray's remote hostname resolution still lets HTTP probes pass.
+     */
+    fun verifyDns(
+        timeoutMs: Long = 8_000L,
+        domain: String = "connectivitycheck.gstatic.com",
+        server: String = "1.1.1.1"
+    ): DnsVerification {
+        if (!running.get()) {
+            return DnsVerification(false, "Tunnel data path is not running")
+        }
+        return try {
+            val result = dnsForwarder.probe(server, domain, timeoutMs)
+            DnsVerification(result.ok, result.detail)
+        } catch (t: Throwable) {
+            DnsVerification(
+                false,
+                "DNS verification error: ${t.message ?: t.javaClass.simpleName}"
+            )
+        }
+    }
+
     fun stop() {
         running.set(false)
         sessions.values.forEach { runCatching { it.closeNow() } }
