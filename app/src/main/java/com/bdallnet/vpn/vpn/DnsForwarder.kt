@@ -52,7 +52,7 @@ internal class DnsForwarder(
     private class SentQuery(val upstreamId: Int, val future: CompletableFuture<ByteArray>)
 
     private inner class ResolverConn(val server: String, connectBudgetMs: Int) {
-        val duplex: Duplex = opener(server, 53, connectBudgetMs)
+        val duplex: Duplex = openDuplexBounded(server, connectBudgetMs)
         private val outLock = Any()
         private val pending = ConcurrentHashMap<Int, Pending>()
         private val nextId = AtomicInteger(Random.nextInt(1, 0xFFFF))
@@ -82,9 +82,6 @@ internal class DnsForwarder(
                 upstreamId = nextId.getAndIncrement() and 0xFFFF
                 if (++tries > 64) throw IOException("DNS connection has too many pending queries")
             }
-            val upstream = query.copyOf()
-            upstream[0] = ((upstreamId shr 8) and 0xFF).toByte()
-            upstream[1] = (upstreamId and 0xFF).toByte()
             val future = CompletableFuture<ByteArray>()
             pending[upstreamId] = Pending(clientId, future)
             if (closed.get()) {
@@ -93,10 +90,15 @@ internal class DnsForwarder(
                 return SentQuery(upstreamId, future)
             }
             try {
-                val framed = ByteArray(2 + upstream.size)
-                framed[0] = ((upstream.size shr 8) and 0xFF).toByte()
-                framed[1] = (upstream.size and 0xFF).toByte()
-                upstream.copyInto(framed, 2)
+                // Build the length-prefixed frame directly and rewrite the two
+                // transaction-ID bytes in place: one allocation/copy per query
+                // instead of a query copy plus a second framed copy.
+                val framed = ByteArray(2 + query.size)
+                framed[0] = ((query.size shr 8) and 0xFF).toByte()
+                framed[1] = (query.size and 0xFF).toByte()
+                query.copyInto(framed, 2)
+                framed[2] = ((upstreamId shr 8) and 0xFF).toByte()
+                framed[3] = (upstreamId and 0xFF).toByte()
                 synchronized(outLock) {
                     val out = duplex.output
                     out.write(framed)
@@ -183,7 +185,7 @@ internal class DnsForwarder(
     private val benchmarkTaskTimeoutMs =
         benchmarkConnectTimeoutMs + 2L * (benchmarkConnectTimeoutMs + benchmarkQueryTimeoutMs) + 2_000L
     private val pool = ThreadPoolExecutor(
-        0,
+        1,
         64,
         30L,
         TimeUnit.SECONDS,
@@ -193,14 +195,87 @@ internal class DnsForwarder(
             override fun newThread(r: Runnable): Thread =
                 Thread(r, "dns-forward-${count.getAndIncrement()}").apply { isDaemon = true }
         }
-    )
+    ).apply { allowCoreThreadTimeOut(true) }
+    private val connectPool = ThreadPoolExecutor(
+        1,
+        64,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        object : ThreadFactory {
+            private val count = AtomicInteger(1)
+            override fun newThread(r: Runnable): Thread =
+                Thread(r, "dns-connect-${count.getAndIncrement()}").apply { isDaemon = true }
+        }
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    /**
+     * Run the blocking resolver connect/handshake with a hard timeout.
+     *
+     * [ProxyConnector.openTcp] accepts a timeout, but some connectors cannot
+     * interrupt their transport's own wait (SSH direct-tcpip blocks in sshj's
+     * channel-open wait up to the SSH connection timeout). Calling the opener
+     * directly let one slow candidate overrun the query deadline before the
+     * candidate loop could try the next resolver, and a shutdown could not
+     * cancel it. The connect runs on a dedicated pool and any connection that
+     * arrives after the budget is closed immediately.
+     */
+    private fun openDuplexBounded(server: String, connectBudgetMs: Int): Duplex {
+        if (closed.get()) throw IOException("DNS forwarder is closed")
+        val budget = connectBudgetMs.coerceAtLeast(1)
+        val future = CompletableFuture<Duplex>()
+        try {
+            connectPool.execute {
+                try {
+                    val duplex = opener(server, 53, budget)
+                    if (!future.complete(duplex)) runCatching { duplex.close() }
+                } catch (t: Throwable) {
+                    future.completeExceptionally(t)
+                }
+            }
+        } catch (t: Throwable) {
+            throw IOException("DNS connect to $server could not be scheduled: ${t.message}", t)
+        }
+        val deadline = System.nanoTime() + budget * 1_000_000L
+        while (true) {
+            if (closed.get()) {
+                future.thenAccept { runCatching { it.close() } }
+                throw IOException("DNS forwarder is closed")
+            }
+            val remainingNs = deadline - System.nanoTime()
+            if (remainingNs <= 0L) {
+                future.thenAccept { runCatching { it.close() } }
+                throw IOException("DNS connect to $server timed out after $budget ms")
+            }
+            val sliceMs = (remainingNs / 1_000_000L).coerceIn(1L, 100L)
+            try {
+                val duplex = future.get(sliceMs, TimeUnit.MILLISECONDS)
+                if (closed.get()) {
+                    runCatching { duplex.close() }
+                    throw IOException("DNS forwarder is closed")
+                }
+                return duplex
+            } catch (_: TimeoutException) {
+                // Still connecting: loop to re-check the deadline and shutdown.
+            } catch (t: ExecutionException) {
+                val cause = t.cause ?: t
+                throw IOException(cause.message ?: "DNS connect to $server failed", cause)
+            } catch (t: InterruptedException) {
+                future.thenAccept { runCatching { it.close() } }
+                Thread.currentThread().interrupt()
+                throw IOException("DNS connect to $server interrupted", t)
+            }
+        }
+    }
 
     fun handleQuery(server: String, query: ByteArray, respond: (ByteArray) -> Unit) {
         if (closed.get()) return
         if (query.size < 12) return
-        val question = parseQuestion(query)
-        if (question != null) {
-            val key = cacheKey(question)
+        // Build the cache key straight from the wire question. This avoids
+        // allocating a Question, a label list and per-label Strings on every
+        // cache hit; full parsing happens only on a miss.
+        val key = cacheKeyFor(query)
+        if (key != null) {
             val hit = cache[key]
             if (hit != null) {
                 if (hit.expiresAt > System.currentTimeMillis()) {
@@ -220,7 +295,7 @@ internal class DnsForwarder(
         try {
             pool.execute(task)
         } catch (_: RejectedExecutionException) {
-            respond(servfail(query, question?.questionEnd ?: query.size))
+            respond(servfail(query, parseQuestion(query)?.questionEnd ?: query.size))
         }
     }
 
@@ -264,7 +339,8 @@ internal class DnsForwarder(
             if (alt !in candidates) candidates += alt
         }
         var lastError: Throwable? = null
-        for ((index, candidate) in candidates.withIndex()) {
+        for (index in candidates.indices) {
+            val candidate = candidates[index]
             if (closed.get()) return null
             val remaining = deadline - System.currentTimeMillis()
             if (remaining <= 0) break
@@ -595,9 +671,12 @@ internal class DnsForwarder(
         val key = cacheKey(question)
         if (cache.size > 1024) {
             val now = System.currentTimeMillis()
-            for (k in cache.keys.toList()) {
-                val entry = cache[k] ?: continue
-                if (entry.expiresAt <= now) cache.remove(k, entry)
+            // ConcurrentHashMap iterators support remove(): prune expired
+            // entries in place instead of allocating a key snapshot list.
+            val iterator = cache.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.value.expiresAt <= now) iterator.remove()
             }
             if (cache.size > 1024) cache.clear()
         }
@@ -606,6 +685,49 @@ internal class DnsForwarder(
 
     private fun cacheKey(q: Question): String =
         "${q.name.lowercase()}|${q.qtype}|${q.qclass}|${q.ednsTag}"
+
+    /**
+     * Equivalent to [parseQuestion] followed by [cacheKey], but builds the
+     * lower-cased key directly with one StringBuilder and no Question/label
+     * list allocation. Returns null exactly when [parseQuestion] would.
+     */
+    private fun cacheKeyFor(query: ByteArray): String? {
+        if (query.size < 12) return null
+        val qd = u16(query, 4)
+        if (qd < 1) return null
+        var off = 12
+        val sb = StringBuilder(32)
+        var first = true
+        while (off < query.size) {
+            val len = query[off].toInt() and 0xFF
+            if (len == 0) {
+                off += 1
+                break
+            }
+            if (len > 63 || (len and 0xC0) != 0 || off + 1 + len > query.size) return null
+            if (!first) sb.append('.')
+            first = false
+            val end = off + 1 + len
+            var i = off + 1
+            while (i < end) {
+                val c = query[i].toInt() and 0xFF
+                sb.append(
+                    if (c in 65..90) (c + 32).toChar()
+                    else if (c < 128) c.toChar()
+                    else '\uFFFD'
+                )
+                i++
+            }
+            off = end
+        }
+        if (off + 4 > query.size) return null
+        val qtype = u16(query, off)
+        val qclass = u16(query, off + 2)
+        val questionEnd = off + 4
+        val tag = if (questionEnd < query.size && qd == 1) ednsTagOf(query, questionEnd) else 0
+        sb.append('|').append(qtype).append('|').append(qclass).append('|').append(tag)
+        return sb.toString()
+    }
 
     /**
      * Key EDNS queries by their DNSSEC DO bit only. The trailing OPT record
@@ -652,7 +774,8 @@ internal class DnsForwarder(
         val qd = u16(query, 4)
         if (qd < 1) return null
         var off = 12
-        val labels = ArrayList<String>()
+        val sb = StringBuilder(32)
+        var first = true
         while (off < query.size) {
             val len = query[off].toInt() and 0xFF
             if (len == 0) {
@@ -660,15 +783,17 @@ internal class DnsForwarder(
                 break
             }
             if (len > 63 || (len and 0xC0) != 0 || off + 1 + len > query.size) return null
-            labels.add(String(query, off + 1, len, Charsets.US_ASCII))
+            if (!first) sb.append('.')
+            first = false
+            sb.append(String(query, off + 1, len, Charsets.US_ASCII))
             off += 1 + len
         }
         if (off + 4 > query.size) return null
         val qtype = u16(query, off)
         val qclass = u16(query, off + 2)
         val questionEnd = off + 4
-        val tag = if (questionEnd < query.size && u16(query, 4) == 1) ednsTagOf(query, questionEnd) else 0
-        return Question(labels.joinToString("."), qtype, qclass, questionEnd, tag)
+        val tag = if (questionEnd < query.size && qd == 1) ednsTagOf(query, questionEnd) else 0
+        return Question(sb.toString(), qtype, qclass, questionEnd, tag)
     }
 
     /** Minimum TTL across answer records; short negative caching otherwise. */
@@ -716,6 +841,7 @@ internal class DnsForwarder(
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         pool.shutdownNow()
+        connectPool.shutdownNow()
         val snapshot = connections.values.toList()
         connections.clear()
         snapshot.forEach { runCatching { it.close() } }

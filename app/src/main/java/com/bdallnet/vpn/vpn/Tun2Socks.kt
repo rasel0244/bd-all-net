@@ -277,11 +277,13 @@ class Tun2Socks(
         val pureAck = payloadLen == 0 &&
             (flags and (FLAG_SYN or FLAG_FIN)) == 0
         if (flags and FLAG_ACK != 0) session.onAck(ack, window, pureAck)
-        if (payloadLen > 0) {
+        val hasFin = flags and FLAG_FIN != 0
+        if (hasFin) {
+            // Coalesce data + FIN into one state update and one ACK instead of
+            // emitting two back-to-back ACKs for the same packet.
+            session.onClientSegment(seq, p, payloadStart, payloadLen, (seq + payloadLen) and SEQ_MASK)
+        } else if (payloadLen > 0) {
             session.onClientData(seq, p, payloadStart, payloadLen)
-        }
-        if (flags and FLAG_FIN != 0) {
-            session.onClientFin((seq + payloadLen) and SEQ_MASK)
         }
     }
 
@@ -568,14 +570,20 @@ class Tun2Socks(
         @Volatile var stream: Duplex? = null
         @Volatile private var lastAdvertisedAvail = MAX_RECV_QUEUE
         private val pumpsStarted = AtomicBoolean(false)
+        // Guards the out-of-order map, rcvNxt advancement and client FIN state.
+        // The TUN reader and the transmit pump (retrying an out-of-order drain
+        // after receive queue space opens) both touch these fields.
+        private val recvLock = Any()
         private val ooo = java.util.TreeMap<Long, ByteArray>(SEQ_ORDER)
         @Volatile private var oooBytes = 0
-        private var clientFin = false
+        @Volatile private var clientFin = false
+        private var pendingFinSeq = -1L
         private var srtt = 0L
         private var rttvar = 0L
         private var rto = 1000L
         private var dupAckCount = 0
         private var lastFastRetransmitSeq = -1L
+        @Volatile private var lastProgressAt = 0L
         private val synOptions: ByteArray = buildList<Byte> {
             add(2); add(4); add(((mss shr 8) and 0xFF).toByte()); add((mss and 0xFF).toByte())
             if (clientOpts.wsOffered) {
@@ -677,6 +685,10 @@ class Tun2Socks(
                             duplex.output.flush()
                             queuedBytes.getAndAdd(-total)
                         }
+                        // If an in-order segment had to be rejected earlier
+                        // because the receive queue was full, retry delivering
+                        // buffered out-of-order bytes as soon as space opens.
+                        onReceiveQueueDrained()
                         // Send window updates as the queue drains (not only when
                         // it crosses half capacity). With a slow tunnel a zero
                         // window that waits for half a megabyte to drain can
@@ -760,6 +772,12 @@ class Tun2Socks(
                 if (ackAdvanced) {
                     dupAckCount = 0
                     lastFastRetransmitSeq = -1L
+                    // Restart the retransmission timer for the next head
+                    // segment when new data is acknowledged. Without this,
+                    // older in-flight segments could already look "expired"
+                    // on the very next timer tick and be retransmitted even
+                    // though the connection is making progress.
+                    lastProgressAt = now
                 } else if (pureAck && ack == sndUna &&
                     previousWindow == scaledWindow && unacked.isNotEmpty()
                 ) {
@@ -777,6 +795,7 @@ class Tun2Socks(
                             lastFastRetransmitSeq = first.seq
                             first.retries += 1
                             first.sentAt = now
+                            lastProgressAt = now
                             fastResend = first
                         }
                         dupAckCount = 0
@@ -797,17 +816,31 @@ class Tun2Socks(
             }
         }
 
-        private fun deliver(data: ByteArray, start: Int, len: Int): Boolean {
+        private fun enqueueOwned(data: ByteArray): Boolean {
+            val len = data.size
             if (len <= 0) return true
             if (queuedBytes.get() + len > MAX_RECV_QUEUE) return false
-            val copy = if (start == 0 && len == data.size) data else data.copyOfRange(start, start + len)
-            if (!outQueue.offer(copy)) return false
+            // Account for the bytes before offering so the transmit pump can
+            // never dequeue the item and subtract its length before it was added.
             queuedBytes.addAndGet(len)
+            if (!outQueue.offer(data)) {
+                queuedBytes.addAndGet(-len)
+                return false
+            }
             rcvNxt = (rcvNxt + len) and SEQ_MASK
             return true
         }
 
-        private fun drainOutOfOrder(): Boolean {
+        private fun deliver(data: ByteArray, start: Int, len: Int): Boolean {
+            if (len <= 0) return true
+            if (start == 0 && len == data.size) return enqueueOwned(data)
+            // Check capacity before copying a slice so a rejected OOO drain
+            // does not allocate a throwaway array.
+            if (queuedBytes.get() + len > MAX_RECV_QUEUE) return false
+            return enqueueOwned(data.copyOfRange(start, start + len))
+        }
+
+        private fun drainOutOfOrderLocked(): Boolean {
             while (true) {
                 val e = ooo.firstEntry() ?: return true
                 val s = e.key
@@ -836,16 +869,39 @@ class Tun2Socks(
             }
         }
 
-        fun onClientData(seq: Long, p: ByteArray, start: Int, len: Int) {
-            if (closed || len <= 0) return
+        private fun maybeConsumePendingFinLocked() {
+            if (!clientFin && pendingFinSeq >= 0L && pendingFinSeq == rcvNxt) {
+                rcvNxt = (rcvNxt + 1) and SEQ_MASK
+                pendingFinSeq = -1L
+                clientFin = true
+            }
+        }
+
+        /**
+         * Retry an out-of-order drain after the transmit pump frees receive
+         * queue space, and acknowledge any sequence/FIN progress that resulted.
+         */
+        fun onReceiveQueueDrained() {
+            var ackNeeded = false
+            synchronized(recvLock) {
+                if (closed) return
+                val before = rcvNxt
+                if (ooo.isNotEmpty()) drainOutOfOrderLocked()
+                maybeConsumePendingFinLocked()
+                ackNeeded = rcvNxt != before
+            }
+            if (ackNeeded) sendAck()
+        }
+
+        private fun processClientDataLocked(seq: Long, p: ByteArray, start: Int, len: Int) {
+            val end = (seq + len) and SEQ_MASK
+            if (seqLE(end, rcvNxt)) {
+                // Pure duplicate: acknowledge below.
+                return
+            }
             var segSeq = seq
             var segStart = start
             var segLen = len
-            val end = (seq + len) and SEQ_MASK
-            if (seqLE(end, rcvNxt)) {
-                sendAck() // pure duplicate
-                return
-            }
             if (seq != rcvNxt) {
                 if (seqLE(seq, rcvNxt)) {
                     // Partially overlapping retransmission: keep only the new
@@ -861,28 +917,70 @@ class Tun2Socks(
             }
             if (segSeq != rcvNxt) {
                 // Out-of-order segment: buffer it (bounded) and ask for the gap.
-                if (seqLE(rcvNxt, segSeq) && oooBytes + segLen <= OOO_LIMIT && ooo.size < 128 && !ooo.containsKey(segSeq)) {
-                    val copy = p.copyOfRange(segStart, segStart + segLen)
-                    ooo[segSeq] = copy
-                    oooBytes += segLen
+                if (seqLE(rcvNxt, segSeq) && oooBytes + segLen <= OOO_LIMIT &&
+                    ooo.size < 128
+                ) {
+                    val segKey = java.lang.Long.valueOf(segSeq)
+                    if (!ooo.containsKey(segKey)) {
+                        ooo[segKey] = p.copyOfRange(segStart, segStart + segLen)
+                        oooBytes += segLen
+                    }
                 }
-                sendAck()
-                return
+            } else if (queuedBytes.get() + segLen <= MAX_RECV_QUEUE) {
+                // Check capacity before copying so a segment rejected by a
+                // full receive queue allocates nothing; the sender will retry
+                // once the window opens.
+                val copy = p.copyOfRange(segStart, segStart + segLen)
+                if (enqueueOwned(copy)) {
+                    if (ooo.isNotEmpty()) drainOutOfOrderLocked()
+                    maybeConsumePendingFinLocked()
+                }
+                // Receive queue full: do not advance rcvNxt, sender will retry
+                // after the window opens and the pump retries drain.
             }
-            val copy = p.copyOfRange(segStart, segStart + segLen)
-            if (!deliver(copy, 0, copy.size)) {
-                // Receive queue full: do not advance, sender will retry after window opens.
-                sendAck()
-                return
+        }
+
+        private fun processClientFinLocked(seq: Long) {
+            if (!clientFin) {
+                if (seq == rcvNxt) {
+                    rcvNxt = (rcvNxt + 1) and SEQ_MASK
+                    pendingFinSeq = -1L
+                    clientFin = true
+                } else if (seqLE(rcvNxt, seq)) {
+                    // FIN arrived before a missing segment. Remember it and
+                    // only half-close once in-order data reaches this sequence,
+                    // so buffered upload bytes are not dropped by closing early.
+                    pendingFinSeq = seq
+                }
             }
-            drainOutOfOrder()
+        }
+
+        fun onClientData(seq: Long, p: ByteArray, start: Int, len: Int) {
+            if (closed || len <= 0) return
+            synchronized(recvLock) {
+                if (closed) return
+                processClientDataLocked(seq, p, start, len)
+            }
+            sendAck()
+        }
+
+        /** Process a TCP packet carrying both data and FIN with a single ACK. */
+        fun onClientSegment(seq: Long, p: ByteArray, start: Int, len: Int, finSeq: Long) {
+            if (closed) return
+            synchronized(recvLock) {
+                if (closed) return
+                if (len > 0) processClientDataLocked(seq, p, start, len)
+                processClientFinLocked(finSeq)
+            }
             sendAck()
         }
 
         fun onClientFin(seq: Long) {
             if (closed) return
-            clientFin = true
-            if (seq == rcvNxt) rcvNxt = (rcvNxt + 1) and SEQ_MASK
+            synchronized(recvLock) {
+                if (closed) return
+                processClientFinLocked(seq)
+            }
             sendAck()
         }
 
@@ -973,6 +1071,13 @@ class Tun2Socks(
             sessions.remove(key)
         }
 
+        /**
+         * Cheap lock-free filter for the periodic timer scan: a session with
+         * no unacknowledged bytes (sndUna == sndNxt) cannot need a retransmit.
+         * The authoritative check still happens under [unacked] in retransmit().
+         */
+        fun mayNeedRetransmit(): Boolean = !closed && sndUna != sndNxt
+
         fun retransmit(now: Long) {
             if (closed) return
             var resend: Sent? = null
@@ -986,8 +1091,9 @@ class Tun2Socks(
                 // congestion. Once the head is acknowledged the next due
                 // segment becomes the head on a later tick.
                 val first = unacked.peekFirst() ?: return
+                val timerBase = maxOf(first.sentAt, lastProgressAt)
                 val effRto = minOf(rto shl minOf(first.retries, 4), 15_000L)
-                if (now - first.sentAt < effRto) return
+                if (now - timerBase < effRto) return
                 if (first.retries >= 8) {
                     limitReached = true
                 } else {
@@ -1022,7 +1128,7 @@ class Tun2Socks(
                 Thread.sleep(200)
                 val now = System.currentTimeMillis()
                 for (session in sessions.values) {
-                    session.retransmit(now)
+                    if (session.mayNeedRetransmit()) session.retransmit(now)
                 }
                 if (now - lastCleanup > cleanupEvery) {
                     lastCleanup = now

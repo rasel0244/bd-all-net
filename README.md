@@ -98,9 +98,13 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.80-release.apk`, 89,819,883 bytes,
-SHA-256 `2dd34115957c0f63dd850cbe41dfdc960591009bf1adc084f7368752fa0aafda`
-(versionCode 81 / versionName 1.0.80); prior artifacts including
+`bd-all-net-1.0.82-release.apk`, 89,827,315 bytes,
+SHA-256 `63d30fdd5c3ccba0b06599bacb1f9ee2a7377d212efd89620b62366cc396827d`
+(versionCode 83 / versionName 1.0.82); prior artifacts including
+`bd-all-net-1.0.81-release.apk` (89,826,271 bytes,
+SHA-256 `69a574f2d97def4fca84d3a6264681b1866253812701963f319a4bf8f55c0582`),
+`bd-all-net-1.0.80-release.apk` (89,819,883 bytes,
+SHA-256 `2dd34115957c0f63dd850cbe41dfdc960591009bf1adc084f7368752fa0aafda`),
 `bd-all-net-1.0.79-release.apk`, `bd-all-net-1.0.78-release.apk`, `bd-all-net-1.0.77-release.apk`, `bd-all-net-v1.0.76-release.apk`, `bd-all-net-v1.0.75-release.apk`,
 `bd-all-net-v1.0.73-release.apk`, `bd-all-net-1.0.72-release.apk`, `bd-all-net-v1.0.71-release.apk`, `bd-all-net-v1.0.70-release.apk`, `bd-all-net-v1.0.69-release.apk`, `bd-all-net-v1.0.68-release.apk`, `bd-all-net-v1.0.67-release.apk`, `bd-all-net-v1.0.66-release.apk`, `bd-all-net-v1.0.65-release.apk`, `bd-all-net-v1.0.64-release.apk`, `bd-all-net-v1.0.63-release.apk`,
 `bd-all-net-v1.0.62-release.apk`,
@@ -114,6 +118,63 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.82 performance optimization release:
+- Integrates all v1.0.80 and v1.0.81 stability/DNS fixes plus the Phase 4
+  working-tree optimizations; no protocol, UI, configuration, import/export,
+  data, package (`com.bdallnet.vpn`) or signing-identity changes.
+  - `Tun2Socks`: received segments check receive-queue capacity before
+    allocating/copying; in-order delivery avoids a duplicate copy; OOO path
+    performs one boxed-key lookup/insert and still keeps the 128-entry /
+    256 KiB bounds; data+FIN segments are coalesced into one state update and
+    ACK; the 200 ms retransmit timer skips idle sessions while preserving
+    authoritative RTO/backoff/head-only/retry semantics; receive/OOO/FIN state
+    remains locked with retry on queue drain.
+  - `DnsForwarder`: cache lookups build the normalized key directly from the
+    wire question without Question/label-list allocations; miss parsing uses a
+    single `StringBuilder`; expired cache eviction is in-place; resolver
+    `send` builds one framed packet directly without copying the query twice;
+    forwarder/connect pools keep a reusable core thread with timeout; bounded
+    resolver connect/failover, per-server connect serialization and shutdown
+    cleanup from v1.0.80/v1.0.81 are preserved.
+- Host-JVM microbenchmarks showed reduced DNS cache-hit allocation
+  (~574 → ~208 B/op) and OOO/DNS-send allocation reductions; these are host-JVM
+  measurements only, not Android device speed claims. JVM harnesses: existing
+  regression checks 117/0 plus targeted Phase4Harness 31/0; Kotlin compile,
+  lintRelease (0 errors), `git diff --check`, APK v2 signature (unchanged
+  certificate `acfc3a7c…62d7d`), package `com.bdallnet.vpn`, versionCode 83 /
+  versionName 1.0.82 and universal arm64-v8a + armeabi-v7a libs verified.
+  Real-device sustained VLESS/SlowDNS benchmarks, handoff and VPS telemetry
+  remain NOT VERIFIED (no adb device or authorized VPS session).
+
+v1.0.81 stability/performance release:
+- Preserves every prior optimization and protocol/UI/config behavior. Adds
+  the already-verified working-tree fixes on top of v1.0.80:
+  - `DnsForwarder` now bounds every resolver connect/handshake with the
+    caller's connect budget on a dedicated daemon connect pool, closes any
+    late connection created after timeout or shutdown, and keeps the
+    per-server connection serialization from v1.0.80. A dead or slow resolver
+    candidate can no longer hold a DNS worker past its query deadline and
+    block failover to the next candidate.
+  - `Tun2Socks` receive path correctness fixes: serialize out-of-order map /
+    `rcvNxt` / FIN state between the TUN reader and transmit pump, retry a
+    rejected out-of-order segment once receive queue space drains, preserve
+    early-FIN ordering so data before FIN is delivered, keep `queuedBytes`
+    accounting accurate, and reset retransmit timer progress only after real
+    forward progress. These improve reliability of VLESS WS (NonTLS 80 /
+    TLS 443) and SlowDNS HC (RX/VX/FT) sustained transfers without changing
+    MTU, window/buffer constants, mux/sockopt settings, DNS selection, server
+    endpoints, credentials, UI or data format.
+- No additional speculative tuning was applied: the advanced network audit
+  found no further safe, evidence-supported source change. JVM harnesses
+  verified the TUN/TCP RX cases (24/0) and DNS bounded-connect/failover cases
+  (4/0) plus DNS lock regression (6/0); `compileReleaseKotlin`,
+  `lintRelease`, `git diff --check` and signed universal APK verification
+  (package `com.bdallnet.vpn`, versionCode 82 / versionName 1.0.81,
+  arm64-v8a + armeabi-v7a, APK Signature Scheme v2 with the unchanged signer
+  certificate `acfc3a7c…62d7d`) PASS. Real-device sustained VLESS/SlowDNS
+  benchmarks, Wi-Fi/mobile handoff and VPS telemetry remain NOT VERIFIED
+  (no adb device or authorized VPS session in this environment).
 
 v1.0.80 DNS forwarder connect-lock fix:
 - `DnsForwarder` no longer holds a single global lock across the blocking
