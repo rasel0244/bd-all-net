@@ -98,9 +98,11 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.84-release.apk`, 89,839,743 bytes,
-SHA-256 `365f99a0edd0fb04eb2e844a55d2b07feacd23bb5a85a2ed2de09473e75e927b`
-(versionCode 85 / versionName 1.0.84); prior artifacts including
+`bd-all-net-1.0.85-release.apk`, 89855927 bytes,
+SHA-256 `f0a9458682f644b71c148013e62ffc8dc68971311e19d07a8b753dc13f6cab17`
+(versionCode 86 / versionName 1.0.85); prior artifacts including
+`bd-all-net-1.0.84-release.apk` (89,839,743 bytes,
+SHA-256 `365f99a0edd0fb04eb2e844a55d2b07feacd23bb5a85a2ed2de09473e75e927b`),
 `bd-all-net-1.0.83-release.apk` (89,829,783 bytes,
 SHA-256 `973d24646e5ffac112b8897be1be2d4c45fdb596a6896a2d6eca43ba7e06c548`),
 `bd-all-net-1.0.82-release.apk` (89,827,315 bytes,
@@ -122,6 +124,37 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.85 background auto-reconnect release:
+- Unexpected-disconnect self-recovery for VLESS and SlowDNS without relying
+  on the Home screen, Activity resume or UI callbacks. The existing VPN
+  foreground service persists user intent (`VpnSessionStore`), returns
+  `START_STICKY` for connect sessions and restores only when the user still
+  wants the VPN on — a manual disconnect/notification Stop/system revoke
+  clears intent synchronously and is never auto-reconnected.
+- Verifier checks TUN/Xray/SlowDNS structural health every second; network
+  changes trigger a fast probe with a short debounce; full network loss shows
+  an honest waiting-for-network state without burning reconnect attempts and
+  resumes immediately when connectivity returns.
+- Adaptive retry policy (`ReconnectPolicy`): immediate first retry, then
+  1/2/4/8/16/32/60 s backoff, max 8 attempts per failure streak, reset only
+  after real connectivity verification. Duplicate attempts and service
+  restart races are guarded by generation/attempt flags. Readiness is still
+  proven by real through-tunnel HTTP/TCP probes before showing CONNECTED.
+- A bounded partial wake lock (10 min timeout, non-reference-counted) is held
+  only during recovery and released on verified connect, manual disconnect,
+  give-up or service destroy.
+- UI/notification/logs show RECONNECTING with attempt count, retry delay or
+  waiting-for-network state; logs show real failure reasons and
+  `Successfully Connected ✅` only after verification. No MTU/TCP-buffer/DNS
+  setting or protocol behaviour was changed.
+- Added host-JVM `ReconnectPolicyHarness` (51 checks: backoff, thresholds,
+  duplicate/manual guards, sticky restore, wake-lock/UI/manifest static
+  Android 9–17 checks). Existing host harnesses 148/0 and Phase6Harness rc=0;
+  compileReleaseKotlin and lintRelease 0 errors / 24 existing warnings.
+- Verified on host only (no ADB/device): real-device background/locked-screen
+  and network-switch behaviour, and OEM-specific FGS/process killing, still
+  require on-device testing.
 
 v1.0.84 update-checker fix release:
 - Root cause of the reported "GitHub API rate limit exceeded (HTTP 403)"

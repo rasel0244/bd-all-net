@@ -106,6 +106,10 @@ fun HomeScreen(
     val connectivityLoss = VpnStatus.connectivityProbeLossPct.collectAsState()
     val connectivityProbes = VpnStatus.connectivityProbes.collectAsState()
     val connectedAtElapsedMs = VpnStatus.connectedAtElapsedMs.collectAsState()
+    val reconnecting = VpnStatus.reconnecting.collectAsState()
+    val reconnectAttempt = VpnStatus.reconnectAttempt.collectAsState()
+    val reconnectMessage = VpnStatus.reconnectMessage.collectAsState()
+    val waitingForNetwork = VpnStatus.waitingForNetwork.collectAsState()
 
     val connected = phase == VpnPhase.CONNECTED
     var connectedSeconds by remember { mutableLongStateOf(0L) }
@@ -121,8 +125,58 @@ fun HomeScreen(
             connectedSeconds = 0L
         }
     }
-    val connecting = phase == VpnPhase.CONNECTING
+    val connecting = phase == VpnPhase.CONNECTING || phase == VpnPhase.RECONNECTING
     val busy = phase == VpnPhase.DISCONNECTING
+    val titleText = when {
+        phase == VpnPhase.CONNECTED && connectivity.value == ConnectivityState.OFFLINE &&
+            waitingForNetwork.value -> "WAITING FOR NETWORK"
+        phase == VpnPhase.CONNECTED && connectivity.value == ConnectivityState.OFFLINE ->
+            "RECONNECTING"
+        else -> when (phase) {
+            VpnPhase.CONNECTED -> "CONNECTED"
+            VpnPhase.CONNECTING -> "CONNECTING"
+            VpnPhase.RECONNECTING -> "RECONNECTING"
+            VpnPhase.DISCONNECTING -> "DISCONNECTING"
+            VpnPhase.ERROR -> "CONNECTION FAILED"
+            VpnPhase.DISCONNECTED -> "DISCONNECTED"
+        }
+    }
+    val statusDetail = when (phase) {
+        VpnPhase.CONNECTED -> when (connectivity.value) {
+            ConnectivityState.ONLINE ->
+                if (connectivityProbes.value > 1) {
+                    "Internet OK • ${connectivityLatency.value} ms • jitter ${connectivityJitter.value} ms • loss ${connectivityLoss.value}% • Tap to disconnect"
+                } else {
+                    "Internet OK • ${connectivityLatency.value} ms • Tap to disconnect"
+                }
+            ConnectivityState.OFFLINE ->
+                reconnectMessage.value.ifBlank { "No internet response — reconnecting automatically" }
+            ConnectivityState.CHECKING -> "Verifying internet connection…"
+            ConnectivityState.UNKNOWN -> "Verifying internet connection…"
+        }
+        VpnPhase.RECONNECTING -> reconnectMessage.value.ifBlank {
+            if (reconnectAttempt.value > 0) {
+                "Reconnecting (attempt ${reconnectAttempt.value}/${
+                    VpnStatus.reconnectMaxAttempts.value
+                })…"
+            } else {
+                "Reconnecting automatically…"
+            }
+        }
+        VpnPhase.CONNECTING ->
+            if (reconnecting.value && reconnectAttempt.value > 0) {
+                reconnectMessage.value.ifBlank {
+                    "Reconnecting (attempt ${reconnectAttempt.value}/${
+                        VpnStatus.reconnectMaxAttempts.value
+                    })…"
+                }
+            } else {
+                "Please wait a moment"
+            }
+        VpnPhase.DISCONNECTING -> "Please wait a moment"
+        VpnPhase.ERROR -> (lastError.value ?: "Tap to retry — open Logs for details")
+        VpnPhase.DISCONNECTED -> "Tap to connect"
+    }
 
     Column(
         modifier = Modifier
@@ -156,20 +210,15 @@ fun HomeScreen(
             }
             Spacer(Modifier.height(18.dp))
             Text(
-                text = when (phase) {
-                    VpnPhase.CONNECTED -> "CONNECTED"
-                    VpnPhase.CONNECTING -> "CONNECTING"
-                    VpnPhase.DISCONNECTING -> "DISCONNECTING"
-                    VpnPhase.ERROR -> "CONNECTION FAILED"
-                    VpnPhase.DISCONNECTED -> "DISCONNECTED"
-                },
+                text = titleText,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 0.9.sp,
-                color = when (phase) {
-                    VpnPhase.CONNECTED -> BdColors.Teal
-                    VpnPhase.DISCONNECTED -> BdColors.InkSoft
-                    VpnPhase.ERROR -> BdColors.Danger
+                color = when {
+                    titleText == "CONNECTED" -> BdColors.Teal
+                    titleText == "DISCONNECTED" || titleText == "WAITING FOR NETWORK" ->
+                        BdColors.InkSoft
+                    phase == VpnPhase.ERROR -> BdColors.Danger
                     else -> BdColors.Ink
                 },
                 textAlign = TextAlign.Center,
@@ -177,23 +226,7 @@ fun HomeScreen(
             )
             Spacer(Modifier.height(5.dp))
             Text(
-                text = when (phase) {
-                    VpnPhase.CONNECTED -> when (connectivity.value) {
-                        ConnectivityState.ONLINE ->
-                            if (connectivityProbes.value > 1) {
-                                "Internet OK • ${connectivityLatency.value} ms • jitter ${connectivityJitter.value} ms • loss ${connectivityLoss.value}% • Tap to disconnect"
-                            } else {
-                                "Internet OK • ${connectivityLatency.value} ms • Tap to disconnect"
-                            }
-                        ConnectivityState.OFFLINE -> "No internet response — reconnecting automatically"
-                        ConnectivityState.CHECKING -> "Verifying internet connection…"
-                        ConnectivityState.UNKNOWN -> "Verifying internet connection…"
-                    }
-                    VpnPhase.CONNECTING -> "Please wait a moment"
-                    VpnPhase.DISCONNECTING -> "Please wait a moment"
-                    VpnPhase.ERROR -> (lastError.value ?: "Tap to retry — open Logs for details")
-                    VpnPhase.DISCONNECTED -> "Tap to connect"
-                },
+                text = statusDetail,
                 fontSize = 12.5.sp,
                 color = if (phase == VpnPhase.ERROR) BdColors.Danger else BdColors.InkSoft,
                 textAlign = TextAlign.Center,

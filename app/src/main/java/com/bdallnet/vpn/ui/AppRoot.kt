@@ -417,7 +417,8 @@ fun AppRoot(
 
     fun toggle() {
         when (phase) {
-            VpnPhase.CONNECTED, VpnPhase.CONNECTING -> BdVpnService.disconnect(context)
+            VpnPhase.CONNECTED, VpnPhase.CONNECTING, VpnPhase.RECONNECTING ->
+                BdVpnService.disconnect(context)
             else -> {
                 val profile = active
                 if (profile == null) {

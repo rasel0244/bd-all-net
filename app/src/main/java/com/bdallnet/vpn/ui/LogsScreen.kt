@@ -145,7 +145,8 @@ fun LogsScreen() {
                     appendUseful(newLines)
                 }
             }
-            VpnPhase.CONNECTING, VpnPhase.ERROR -> appendUseful(newLines)
+            VpnPhase.CONNECTING, VpnPhase.RECONNECTING, VpnPhase.ERROR ->
+                appendUseful(newLines)
         }
         previousPhase = phase
     }

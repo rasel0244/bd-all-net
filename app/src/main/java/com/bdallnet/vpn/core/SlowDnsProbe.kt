@@ -1003,6 +1003,15 @@ object SlowDnsProbe {
     }
 
     /**
+     * True when Android currently reports a real non-VPN internet network
+     * (Wi-Fi, mobile data, Ethernet, ...). Used by background self-recovery to
+     * distinguish "no underlying network" (wait for connectivity instead of
+     * burning reconnect attempts) from a broken tunnel on a live network.
+     */
+    fun hasUnderlyingNetwork(context: Context): Boolean =
+        underlyingNetworks(context).isNotEmpty()
+
+    /**
      * Read non-VPN Android networks and their LinkProperties DNS servers.
      * VPN/TUN transports (including this app's own tun0) are always excluded so
      * resolver probes and bootstrap lookups can never loop back into the VPN.

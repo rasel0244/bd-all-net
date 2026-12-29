@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -25,6 +26,7 @@ import com.bdallnet.vpn.core.XrayRunner
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.data.ProfileRepository
 import com.bdallnet.vpn.data.UsageRepository
+import com.bdallnet.vpn.data.VpnSessionStore
 import com.bdallnet.vpn.model.Profile
 import com.bdallnet.vpn.model.Protocol
 import com.bdallnet.vpn.model.ResolverMode
@@ -54,19 +56,22 @@ class BdVpnService : VpnService() {
         private const val WORKER_JOIN_TIMEOUT_MS = 3000L
         private const val CONNECT_TIMEOUT_STANDARD_MS = 60_000L
         private const val CONNECT_TIMEOUT_SLOWDNS_MS = 180_000L
-        private const val VERIFY_INTERVAL_MS = 15_000L
-        private const val VERIFY_TIMEOUT_MS = 12_000L
+        private const val VERIFY_INTERVAL_MS = ReconnectPolicy.VERIFY_INTERVAL_MS
+        private const val VERIFY_TIMEOUT_MS = ReconnectPolicy.VERIFY_TIMEOUT_MS
+        private const val FAST_VERIFY_TIMEOUT_MS = ReconnectPolicy.FAST_VERIFY_TIMEOUT_MS
+        private const val FAST_RECHECK_MS = ReconnectPolicy.FAST_RECHECK_MS
+        private const val STRUCTURAL_CHECK_INTERVAL_MS =
+            ReconnectPolicy.STRUCTURAL_CHECK_INTERVAL_MS
         private const val INITIAL_VERIFY_TIMEOUT_STANDARD_MS = 20_000L
         private const val INITIAL_VERIFY_TIMEOUT_SLOWDNS_MS = 40_000L
         /** Consecutive failed probes required before the tunnel is restarted. */
-        private const val VERIFY_FAILURES_BEFORE_RECONNECT = 3
+        private const val VERIFY_FAILURES_BEFORE_RECONNECT =
+            ReconnectPolicy.VERIFY_FAILURES_BEFORE_RECONNECT
         /** Minimum time an established tunnel stays up while probes are failing. */
-        private const val OFFLINE_GRACE_MS = 30_000L
+        private const val OFFLINE_GRACE_MS = ReconnectPolicy.OFFLINE_GRACE_MS
         /** Let a new underlying network settle before probing after a callback. */
-        private const val NETWORK_VERIFY_DEBOUNCE_MS = 1_000L
-        private const val MAX_AUTO_RECONNECT = 8
-        private const val AUTO_RECONNECT_BASE_MS = 3_000L
-        private const val AUTO_RECONNECT_MAX_MS = 60_000L
+        private const val NETWORK_VERIFY_DEBOUNCE_MS = ReconnectPolicy.NETWORK_VERIFY_DEBOUNCE_MS
+        private const val MAX_AUTO_RECONNECT = ReconnectPolicy.MAX_AUTO_RECONNECT
         private const val NETWORK_RECONNECT_COOLDOWN_MS = 12_000L
         private const val DNS_TIMEOUT_STANDARD_MS = 6_000L
         private const val DNS_TIMEOUT_SLOWDNS_MS = 12_000L
@@ -310,6 +315,14 @@ class BdVpnService : VpnService() {
     private var pendingProfileDelayMs = 0L
     private var autoReconnectAttempts = 0
     private var autoReconnectTriggered = false
+    /** Profile waiting for an underlying network before the next auto attempt. */
+    private var awaitingNetworkProfile: Profile? = null
+    /** Profile whose automatic retry is sitting in the backoff timer. */
+    @Volatile private var scheduledRetryProfile: Profile? = null
+    /** Explicit manual/system disconnect blocks every automatic recovery path. */
+    @Volatile private var manualDisconnectRequested = false
+    /** Short-lived partial wake lock held only while recovery is in progress. */
+    @Volatile private var recoveryWakeLock: PowerManager.WakeLock? = null
     private var lastNetworkReconnectAt = 0L
     private var reconnectGeneration = 0L
     private var destroyed = false
@@ -322,6 +335,11 @@ class BdVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         UsageRepository.load()
+        ProfileRepository.load()
+        // A fresh service instance starts with clean reconnect presentation.
+        VpnStatus.resetReconnectState()
+        manualDisconnectRequested = VpnSessionStore.isManualDisconnect(this) &&
+            !VpnSessionStore.isDesiredConnected(this)
         // DNS probe sockets are explicitly protected from our own VPN and then
         // bound to a non-VPN underlying mobile/Wi-Fi network in SlowDnsProbe.
         SlowDnsProbe.setSocketProtector { socket ->
@@ -332,13 +350,18 @@ class BdVpnService : VpnService() {
     }
 
     /**
-     * Underlying network changes are advisory, never a reason to tear down a
-     * healthy tunnel. While CONNECTING, an automatic SlowDNS profile may need
-     * to restart resolver detection; once CONNECTED the verifier probes the
-     * existing tunnel first and only reconnects if real checks keep failing
-     * through the grace period.
+     * Underlying network changes are advisory while the tunnel is healthy: the
+     * verifier probes first and only reconnects when real checks fail. A full
+     * network loss puts a CONNECTED tunnel into an honest wait-for-network
+     * state instead of burning retry attempts. If an automatic reconnect was
+     * waiting for connectivity, a returning network starts it immediately.
      */
     private fun onResolverNetworkChanged(reason: String) {
+        val hasUnderlying = SlowDnsProbe.hasUnderlyingNetwork(this)
+        if (hasUnderlying) {
+            if (resumeAwaitingNetwork(reason)) return
+            if (resumeScheduledReconnect(reason)) return
+        }
         val current: ConnectSession? = synchronized(stateLock) { session }
         val profile = current?.profile ?: return
         // Both first-class SlowDNS profiles and Xray profiles tunneled through
@@ -350,7 +373,9 @@ class BdVpnService : VpnService() {
         val now = System.currentTimeMillis()
         when (phase) {
             VpnPhase.CONNECTING -> {
-                if (autoResolver && claimNetworkReconnect(now, NETWORK_RECONNECT_COOLDOWN_MS)) {
+                if (autoResolver && hasUnderlying &&
+                    claimNetworkReconnect(now, NETWORK_RECONNECT_COOLDOWN_MS)
+                ) {
                     LogStore.info("SlowDNS: $reason — retrying automatic resolver detection")
                     scheduleAutoReconnect(
                         profile,
@@ -370,10 +395,116 @@ class BdVpnService : VpnService() {
                 // verifier failure) picks the new network's fresh benchmark.
                 // Forcing a reconnect here interrupted healthy transfers on
                 // every link/DNS callback.
-                LogStore.info("Network change detected ($reason) — verifying tunnel before any reconnect")
-                current.requestVerificationNow(reason)
+                LogStore.info(
+                    if (hasUnderlying) {
+                        "Network change detected ($reason) — verifying tunnel before any reconnect"
+                    } else {
+                        "Underlying network lost ($reason) — waiting for network"
+                    }
+                )
+                current.requestVerificationNow(if (hasUnderlying) reason else "underlying network lost")
             }
             else -> Unit
+        }
+    }
+
+    /**
+     * Skip the remaining exponential backoff when a returning/validated
+     * underlying network arrives, but only while an automatic retry is
+     * pending and the user still wants the VPN connected.
+     */
+    private fun resumeScheduledReconnect(reason: String): Boolean {
+        var started = false
+        synchronized(stateLock) {
+            if (destroyed || manualDisconnectRequested) return@synchronized
+            if (!VpnSessionStore.isDesiredConnected(this)) return@synchronized
+            val waiting = scheduledRetryProfile ?: return@synchronized
+            if (VpnStatus.phase.value != VpnPhase.RECONNECTING || session != null) {
+                return@synchronized
+            }
+            if (!ReconnectPolicy.hasAttemptsRemaining(autoReconnectAttempts)) {
+                scheduledRetryProfile = null
+                return@synchronized
+            }
+            scheduledRetryProfile = null
+            val nextAttempt = ReconnectPolicy.nextAttemptNumber(autoReconnectAttempts)
+            reconnectGeneration++
+            ensureRecoveryWakeLockLocked()
+            VpnStatus.reconnecting.value = true
+            VpnStatus.reconnectAttempt.value = nextAttempt
+            VpnStatus.reconnectMaxAttempts.value = MAX_AUTO_RECONNECT
+            VpnStatus.waitingForNetwork.value = false
+            VpnStatus.reconnectMessage.value =
+                "Reconnecting (attempt $nextAttempt/$MAX_AUTO_RECONNECT)…"
+            LogStore.info(
+                "Network available again ($reason) — retrying now instead of waiting " +
+                    "(attempt $nextAttempt/$MAX_AUTO_RECONNECT)"
+            )
+            updateNotification("Reconnecting…", waiting.name)
+            startSessionLocked(waiting, auto = true)
+            started = true
+        }
+        return started
+    }
+
+    /**
+     * Start the next automatic attempt immediately when a network returns
+     * while the service is waiting in the RECONNECTING state. Must never run
+     * after an explicit manual disconnect.
+     */
+    private fun resumeAwaitingNetwork(reason: String): Boolean {
+        var started = false
+        synchronized(stateLock) {
+            if (destroyed || manualDisconnectRequested) return@synchronized
+            if (!VpnSessionStore.isDesiredConnected(this)) return@synchronized
+            val waiting = awaitingNetworkProfile ?: return@synchronized
+            if (VpnStatus.phase.value != VpnPhase.RECONNECTING || session != null) {
+                return@synchronized
+            }
+            if (!ReconnectPolicy.hasAttemptsRemaining(autoReconnectAttempts)) {
+                awaitingNetworkProfile = null
+                return@synchronized
+            }
+            awaitingNetworkProfile = null
+            autoReconnectTriggered = false
+            reconnectGeneration++
+            ensureRecoveryWakeLockLocked()
+            LogStore.info(
+                "Network available again ($reason) — reconnecting immediately " +
+                    "(attempt ${autoReconnectAttempts + 1}/$MAX_AUTO_RECONNECT)"
+            )
+            updateNotification("Reconnecting…", waiting.name)
+            startSessionLocked(waiting, auto = true)
+            started = true
+        }
+        return started
+    }
+
+    /** Must be called with stateLock held. */
+    private fun ensureRecoveryWakeLockLocked() {
+        if (manualDisconnectRequested) return
+        ensureRecoveryWakeLock()
+    }
+
+    private fun ensureRecoveryWakeLock() {
+        if (manualDisconnectRequested) return
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val lock = recoveryWakeLock ?: pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "bdallnet:vpn-recovery"
+            ).apply {
+                setReferenceCounted(false)
+            }.also { recoveryWakeLock = it }
+            lock.acquire(ReconnectPolicy.RECOVERY_WAKE_LOCK_TIMEOUT_MS)
+        }.onFailure {
+            LogStore.warn("Could not acquire recovery wake lock: ${it.message}")
+        }
+    }
+
+    private fun releaseRecoveryWakeLock() {
+        runCatching {
+            recoveryWakeLock?.let { if (it.isHeld) it.release() }
         }
     }
 
@@ -411,6 +542,7 @@ class BdVpnService : VpnService() {
                         VpnStatus.serverName.value.ifBlank { "Closing tunnel" }
                     )
                 )
+                markManualDisconnect("Manual disconnect requested — automatic reconnect disabled")
                 requestDisconnect("Disconnected")
                 return START_NOT_STICKY
             }
@@ -419,6 +551,7 @@ class BdVpnService : VpnService() {
                 val profile = ProfileRepository.find(profileId)
                 if (profile == null) {
                     LogStore.error("Profile not found")
+                    blockedAutoReconnect("Profile not found")
                     startVpnForeground(
                         buildNotification("Disconnecting…", "Closing tunnel")
                     )
@@ -429,25 +562,143 @@ class BdVpnService : VpnService() {
                 val title = when (phase) {
                     VpnPhase.CONNECTED -> "Connected"
                     VpnPhase.CONNECTING -> "Connecting…"
+                    VpnPhase.RECONNECTING -> "Reconnecting…"
                     VpnPhase.DISCONNECTING -> "Disconnecting…"
                     else -> "Connecting…"
                 }
                 // A duplicate CONNECT must never relabel an active tunnel with
                 // the other request's profile; only a fresh attempt uses it.
                 val text = when (phase) {
-                    VpnPhase.CONNECTED, VpnPhase.CONNECTING, VpnPhase.DISCONNECTING ->
+                    VpnPhase.CONNECTED, VpnPhase.CONNECTING, VpnPhase.DISCONNECTING,
+                    VpnPhase.RECONNECTING ->
                         VpnStatus.serverName.value.ifBlank { profile.name }
                     else -> profile.name
                 }
                 startVpnForeground(buildNotification(title, text))
                 requestConnect(profile)
-                return START_NOT_STICKY
+                // START_STICKY lets Android recreate the VPN foreground service
+                // if the process is killed in the background; the persisted
+                // desiredConnected flag decides whether it reconnects.
+                return START_STICKY
             }
             else -> {
-                endOrphanedService()
-                return START_NOT_STICKY
+                // A null/unknown intent after process death is Android's
+                // START_STICKY redelivery: restore only if the user still
+                // wants the VPN connected, never after a manual disconnect.
+                return restoreOrEndService()
             }
         }
+    }
+
+    /** Explicit manual/system stop; blocks every automatic recovery path. */
+    private fun markManualDisconnect(logMessage: String) {
+        manualDisconnectRequested = true
+        VpnSessionStore.markManualDisconnect(this)
+        synchronized(stateLock) {
+            awaitingNetworkProfile = null
+            scheduledRetryProfile = null
+            pendingProfile = null
+            pendingProfileAuto = false
+            pendingProfileDelayMs = 0L
+            autoReconnectAttempts = 0
+            autoReconnectTriggered = false
+            reconnectGeneration++
+            VpnStatus.resetReconnectState()
+        }
+        releaseRecoveryWakeLock()
+        LogStore.info(logMessage)
+    }
+
+    /** Stop automatic recovery without a manual tap (e.g. profile missing/limit). */
+    private fun blockedAutoReconnect(logMessage: String) {
+        manualDisconnectRequested = true
+        VpnSessionStore.markAutoReconnectStopped(this)
+        synchronized(stateLock) {
+            awaitingNetworkProfile = null
+            scheduledRetryProfile = null
+            pendingProfile = null
+            pendingProfileAuto = false
+            pendingProfileDelayMs = 0L
+            autoReconnectAttempts = 0
+            autoReconnectTriggered = false
+            reconnectGeneration++
+            VpnStatus.resetReconnectState()
+        }
+        releaseRecoveryWakeLock()
+        LogStore.warn(logMessage)
+    }
+
+    private fun restoreOrEndService(): Int {
+        val desired = VpnSessionStore.isDesiredConnected(this) &&
+            !VpnSessionStore.isManualDisconnect(this)
+        val currentSession: ConnectSession? = synchronized(stateLock) { session }
+        if (!desired && currentSession == null) {
+            endOrphanedService()
+            return START_NOT_STICKY
+        }
+        if (currentSession != null) {
+            val phase = VpnStatus.phase.value
+            val title = when (phase) {
+                VpnPhase.CONNECTED -> "Connected"
+                VpnPhase.CONNECTING -> "Connecting…"
+                VpnPhase.RECONNECTING -> "Reconnecting…"
+                VpnPhase.DISCONNECTING -> "Disconnecting…"
+                else -> "Connecting…"
+            }
+            startVpnForeground(
+                buildNotification(title, VpnStatus.serverName.value.ifBlank { currentSession.profile.name })
+            )
+            return if (desired) START_STICKY else START_NOT_STICKY
+        }
+        val profileId = VpnSessionStore.lastProfileId(this)
+        val profile = ProfileRepository.find(profileId)
+        if (!desired || profile == null) {
+            endOrphanedService()
+            return START_NOT_STICKY
+        }
+        startVpnForeground(buildNotification("Reconnecting…", profile.name))
+        val hasNetwork = SlowDnsProbe.hasUnderlyingNetwork(this)
+        synchronized(stateLock) {
+            if (destroyed) return START_NOT_STICKY
+            manualDisconnectRequested = false
+            pendingProfile = null
+            pendingProfileAuto = false
+            pendingProfileDelayMs = 0L
+            autoReconnectAttempts = 0
+            autoReconnectTriggered = false
+            awaitingNetworkProfile = null
+            scheduledRetryProfile = null
+            VpnStatus.phase.value = VpnPhase.RECONNECTING
+            VpnStatus.serverName.value = profile.name
+            VpnStatus.protocolLabel.value = profile.protocol.label
+            VpnStatus.reconnecting.value = true
+            VpnStatus.reconnectAttempt.value = 1
+            VpnStatus.reconnectMaxAttempts.value = MAX_AUTO_RECONNECT
+            VpnStatus.waitingForNetwork.value = !hasNetwork
+            VpnStatus.reconnectMessage.value = if (hasNetwork) {
+                "Reconnecting (attempt 1/$MAX_AUTO_RECONNECT)…"
+            } else {
+                "Waiting for network…"
+            }
+            if (!hasNetwork) {
+                awaitingNetworkProfile = profile
+                VpnStatus.connectivity.value = ConnectivityState.OFFLINE
+                VpnStatus.connectivityDetail.value = "No underlying network — waiting for network"
+                LogStore.warn(
+                    "Android restarted the VPN service while offline — " +
+                        "waiting for network before reconnecting"
+                )
+            } else {
+                ensureRecoveryWakeLockLocked()
+                LogStore.warn(
+                    "Android restarted the VPN service — auto-reconnecting " +
+                        "${profile.name} (attempt 1/$MAX_AUTO_RECONNECT)"
+                )
+                updateNotification("Reconnecting…", profile.name)
+                startSessionLocked(profile, auto = true)
+            }
+        }
+        return START_STICKY
     }
 
     private fun endOrphanedService() {
@@ -469,7 +720,7 @@ class BdVpnService : VpnService() {
         synchronized(stateLock) {
             if (destroyed) return
             when (VpnStatus.phase.value) {
-                VpnPhase.CONNECTING, VpnPhase.CONNECTED -> {
+                VpnPhase.CONNECTING, VpnPhase.CONNECTED, VpnPhase.RECONNECTING -> {
                     LogStore.warn("A VPN connection is already active or connecting — duplicate CONNECT ignored")
                     return
                 }
@@ -477,24 +728,56 @@ class BdVpnService : VpnService() {
                     pendingProfile = profile
                     pendingProfileAuto = false
                     pendingProfileDelayMs = 0L
+                    manualDisconnectRequested = false
+                    VpnSessionStore.markUserConnected(this, profile.id)
                     LogStore.info("Connect requested while disconnecting — queued until stop completes")
                     return
                 }
                 VpnPhase.DISCONNECTED, VpnPhase.ERROR -> {
                     // A manual tap always starts fresh and cancels any pending
-                    // automatic retry/backoff timer.
+                    // automatic retry/backoff timer and wait-for-network state.
+                    manualDisconnectRequested = false
+                    VpnSessionStore.markUserConnected(this, profile.id)
                     autoReconnectAttempts = 0
+                    autoReconnectTriggered = false
+                    awaitingNetworkProfile = null
+                    scheduledRetryProfile = null
                     reconnectGeneration++
+                    VpnStatus.resetReconnectState()
                     startSessionLocked(profile, auto = false)
                 }
             }
         }
     }
 
+    /** Must be called with stateLock held. */
     private fun startSessionLocked(profile: Profile, auto: Boolean = false) {
+        if (auto) {
+            if (manualDisconnectRequested || !VpnSessionStore.isDesiredConnected(this)) {
+                LogStore.info("Automatic reconnect suppressed — VPN was manually disconnected")
+                VpnStatus.phase.value = VpnPhase.DISCONNECTED
+                VpnStatus.resetReconnectState()
+                releaseRecoveryWakeLock()
+                return
+            }
+        }
         reconnectGeneration++
         autoReconnectTriggered = false
+        awaitingNetworkProfile = null
+        scheduledRetryProfile = null
         val id = ++nextSessionId
+        if (auto) {
+            autoReconnectAttempts += 1
+            VpnStatus.reconnecting.value = true
+            VpnStatus.reconnectAttempt.value = autoReconnectAttempts
+            VpnStatus.reconnectMaxAttempts.value = MAX_AUTO_RECONNECT
+            VpnStatus.waitingForNetwork.value = false
+            VpnStatus.reconnectMessage.value =
+                "Reconnecting (attempt $autoReconnectAttempts/$MAX_AUTO_RECONNECT)…"
+            ensureRecoveryWakeLockLocked()
+        } else {
+            VpnStatus.resetReconnectState()
+        }
         val newSession = ConnectSession(id, profile, auto)
         clearResolverState()
         resetConnectivityState()
@@ -516,8 +799,11 @@ class BdVpnService : VpnService() {
         val worker = Thread({ runConnect(newSession) }, "vpn-connect-$id").apply { isDaemon = true }
         newSession.worker = worker
         worker.start()
+        val attemptSuffix = if (auto) {
+            " (attempt $autoReconnectAttempts/$MAX_AUTO_RECONNECT)"
+        } else ""
         LogStore.info(
-            (if (auto) "Auto-reconnecting " else "Connecting ") +
+            (if (auto) "Auto-reconnecting$attemptSuffix " else "Connecting ") +
                 "${profile.name} [${profile.protocol.label}] " +
                 "${profile.server}:${profile.port}"
         )
@@ -670,6 +956,8 @@ class BdVpnService : VpnService() {
             synchronized(stateLock) {
                 if (session === s) autoReconnectAttempts = 0
             }
+            VpnStatus.resetReconnectState()
+            releaseRecoveryWakeLock()
 
             var established = false
             var tickerThread: Thread? = null
@@ -698,9 +986,14 @@ class BdVpnService : VpnService() {
             verifierThread?.start()
             synchronized(stateLock) {
                 if (session === s && !s.cancelled && VpnStatus.phase.value == VpnPhase.CONNECTED) {
+                    VpnStatus.reconnecting.value = false
+                    VpnStatus.reconnectAttempt.value = 0
+                    VpnStatus.reconnectMessage.value = ""
+                    VpnStatus.waitingForNetwork.value = false
+                    releaseRecoveryWakeLock()
                     updateNotification("Connected", "${profile.name} • ${initial.latencyMs} ms")
                     LogStore.info(
-                        "Tunnel established and internet verified through ${profile.name}: " +
+                        "Successfully Connected ✅ — internet verified through ${profile.name}: " +
                             "${initial.detail}"
                     )
                 }
@@ -732,6 +1025,9 @@ class BdVpnService : VpnService() {
         // Keep session attached while cleaning up so a concurrent DISCONNECT
         // waits for the teardown to actually finish.
         runCatching { s.teardownAndWait(joinTimeoutMs = 0) }
+        val hasNetwork = SlowDnsProbe.hasUnderlyingNetwork(this)
+        var releaseWake = false
+        var stopService = false
         synchronized(stateLock) {
             if (session !== s) return
             session = null
@@ -742,44 +1038,140 @@ class BdVpnService : VpnService() {
             resetTrafficFlows()
             clearResolverState()
             resetConnectivityState()
-            if (VpnStatus.phase.value == VpnPhase.CONNECTING) {
+            val autoWanted = s.autoReconnect && !destroyed && pendingProfile == null &&
+                !manualDisconnectRequested && VpnSessionStore.isDesiredConnected(this)
+            if (autoWanted) {
+                if (!hasNetwork) {
+                    // The underlying network vanished during the attempt. Do
+                    // not consume the retry budget or spin while offline: wait
+                    // for the network callback to resume immediately.
+                    if (autoReconnectAttempts > 0) autoReconnectAttempts -= 1
+                    awaitingNetworkProfile = s.profile
+                    VpnStatus.phase.value = VpnPhase.RECONNECTING
+                    VpnStatus.reconnecting.value = true
+                    VpnStatus.reconnectAttempt.value = autoReconnectAttempts + 1
+                    VpnStatus.reconnectMaxAttempts.value = MAX_AUTO_RECONNECT
+                    VpnStatus.waitingForNetwork.value = true
+                    VpnStatus.reconnectMessage.value = "Waiting for network…"
+                    VpnStatus.lastError.value = null
+                    VpnStatus.connectivity.value = ConnectivityState.OFFLINE
+                    VpnStatus.connectivityDetail.value =
+                        "No underlying network — waiting for network"
+                    updateNotification("Reconnecting…", "Waiting for network")
+                    LogStore.warn(
+                        "No underlying network — waiting for network before retrying " +
+                            "${s.profile.name}"
+                    )
+                    releaseWake = true
+                } else if (ReconnectPolicy.hasAttemptsRemaining(autoReconnectAttempts)) {
+                    val nextAttempt = ReconnectPolicy.nextAttemptNumber(autoReconnectAttempts)
+                    val delay = autoReconnectBackoff(nextAttempt)
+                    VpnStatus.phase.value = VpnPhase.RECONNECTING
+                    VpnStatus.reconnecting.value = true
+                    VpnStatus.reconnectAttempt.value = nextAttempt
+                    VpnStatus.reconnectMaxAttempts.value = MAX_AUTO_RECONNECT
+                    VpnStatus.waitingForNetwork.value = false
+                    VpnStatus.reconnectMessage.value = if (delay > 0) {
+                        "Reconnecting in ${delay / 1000}s " +
+                            "(attempt $nextAttempt/$MAX_AUTO_RECONNECT)…"
+                    } else {
+                        "Reconnecting (attempt $nextAttempt/$MAX_AUTO_RECONNECT)…"
+                    }
+                    VpnStatus.lastError.value = null
+                    updateNotification("Reconnecting…", s.profile.name)
+                    LogStore.warn(
+                        "Auto-reconnect attempt $nextAttempt/$MAX_AUTO_RECONNECT scheduled" +
+                            (if (delay > 0) " in ${delay / 1000}s" else " immediately") +
+                            " after connection failure"
+                    )
+                    scheduleDelayedStartLocked(s.profile, auto = true, delayMs = delay)
+                    ensureRecoveryWakeLockLocked()
+                } else {
+                    manualDisconnectRequested = true
+                    awaitingNetworkProfile = null
+                    pendingProfile = null
+                    pendingProfileAuto = false
+                    pendingProfileDelayMs = 0L
+                    VpnSessionStore.markAutoReconnectStopped(this)
+                    VpnStatus.phase.value = VpnPhase.ERROR
+                    VpnStatus.lastError.value =
+                        "Automatic reconnect stopped after $MAX_AUTO_RECONNECT attempts — tap Connect to retry"
+                    VpnStatus.connectivity.value = ConnectivityState.OFFLINE
+                    VpnStatus.reconnectAttempt.value = MAX_AUTO_RECONNECT
+                    VpnStatus.reconnecting.value = false
+                    VpnStatus.waitingForNetwork.value = false
+                    VpnStatus.reconnectMessage.value = ""
+                    updateNotification(
+                        "Connection failed",
+                        "Automatic reconnect stopped — tap Connect to retry"
+                    )
+                    LogStore.error(
+                        "Automatic reconnect stopped after $MAX_AUTO_RECONNECT attempts — tap connect to retry"
+                    )
+                    releaseWake = true
+                    stopService = true
+                }
+            } else if (VpnStatus.phase.value == VpnPhase.CONNECTING) {
+                // Only an automatic reconnect retries by itself; a manual
+                // connect failure returns to ERROR so the user can correct
+                // the profile or network without a retry loop.
                 VpnStatus.lastError.value = message
                 VpnStatus.phase.value = VpnPhase.ERROR
+                VpnStatus.resetReconnectState()
                 updateNotification("Connection failed", message)
+                stopService = false
             }
-            // Only an automatic reconnect retries by itself; a manual connect
-            // failure returns to ERROR so the user can correct the profile or
-            // network without being trapped in a retry loop.
-            if (s.autoReconnect && !destroyed && pendingProfile == null &&
-                autoReconnectAttempts < MAX_AUTO_RECONNECT
-            ) {
-                autoReconnectAttempts += 1
-                val delay = autoReconnectBackoff(autoReconnectAttempts)
-                LogStore.warn(
-                    "Auto-reconnect ${autoReconnectAttempts}/$MAX_AUTO_RECONNECT " +
-                        "in ${delay / 1000}s after connection failure"
-                )
-                updateNotification("Reconnecting…", s.profile.name)
-                scheduleDelayedStartLocked(s.profile, auto = true, delayMs = delay)
-            }
+        }
+        if (releaseWake) releaseRecoveryWakeLock()
+        if (stopService) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            cancelOngoingNotification()
+            stopSelf()
         }
     }
 
-    private fun autoReconnectBackoff(attempt: Int): Long {
-        val shift = (attempt - 1).coerceIn(0, 5)
-        return minOf(AUTO_RECONNECT_BASE_MS shl shift, AUTO_RECONNECT_MAX_MS)
-    }
+    private fun autoReconnectBackoff(attempt: Int): Long = ReconnectPolicy.retryDelayMs(attempt)
 
     /** Must be called with stateLock held. */
     private fun scheduleDelayedStartLocked(profile: Profile, auto: Boolean, delayMs: Long) {
         val generation = ++reconnectGeneration
+        if (auto) scheduledRetryProfile = profile else scheduledRetryProfile = null
         mainHandler.postDelayed({
             synchronized(stateLock) {
                 if (destroyed || generation != reconnectGeneration || session != null) return@synchronized
-                if (VpnStatus.phase.value != VpnPhase.DISCONNECTED &&
-                    VpnStatus.phase.value != VpnPhase.ERROR
+                if (auto && (manualDisconnectRequested ||
+                        !VpnSessionStore.isDesiredConnected(this@BdVpnService))
+                ) {
+                    scheduledRetryProfile = null
+                    return@synchronized
+                }
+                val phase = VpnStatus.phase.value
+                if (phase != VpnPhase.DISCONNECTED &&
+                    phase != VpnPhase.ERROR &&
+                    phase != VpnPhase.RECONNECTING
                 ) return@synchronized
-                updateNotification("Connecting…", profile.name)
+                scheduledRetryProfile = null
+                if (auto && !SlowDnsProbe.hasUnderlyingNetwork(this@BdVpnService)) {
+                    // Backoff elapsed while still offline: wait for the
+                    // network callback without spending another attempt.
+                    awaitingNetworkProfile = profile
+                    VpnStatus.phase.value = VpnPhase.RECONNECTING
+                    VpnStatus.reconnecting.value = true
+                    VpnStatus.reconnectAttempt.value =
+                        ReconnectPolicy.nextAttemptNumber(autoReconnectAttempts)
+                    VpnStatus.waitingForNetwork.value = true
+                    VpnStatus.reconnectMessage.value = "Waiting for network…"
+                    VpnStatus.connectivity.value = ConnectivityState.OFFLINE
+                    VpnStatus.connectivityDetail.value =
+                        "No underlying network — waiting for network"
+                    updateNotification("Reconnecting…", "Waiting for network")
+                    releaseRecoveryWakeLock()
+                    LogStore.warn(
+                        "Still offline after retry delay — waiting for network before retrying"
+                    )
+                    return@synchronized
+                }
+                updateNotification(if (auto) "Reconnecting…" else "Connecting…", profile.name)
                 startSessionLocked(profile, auto = auto)
             }
         }, delayMs.coerceAtLeast(0L))
@@ -795,31 +1187,47 @@ class BdVpnService : VpnService() {
         var delay = 0L
         var giveUp = false
         var generation = 0L
+        val hasNetwork = SlowDnsProbe.hasUnderlyingNetwork(this)
+        val desired = VpnSessionStore.isDesiredConnected(this)
         synchronized(stateLock) {
-            if (destroyed) return false
+            if (destroyed || manualDisconnectRequested || !desired) return false
             val phase = VpnStatus.phase.value
             val allowed = phase == VpnPhase.CONNECTED || (allowConnecting && phase == VpnPhase.CONNECTING)
             if (session == null || !allowed) return false
             // One automatic reconnect at a time: a second verifier/network
             // failure arriving during teardown must not consume another
             // attempt or restart the session twice.
-            if (autoReconnectTriggered || pendingProfile != null && phase != VpnPhase.CONNECTING) return false
-            autoReconnectTriggered = true
-            generation = reconnectGeneration
-            if (autoReconnectAttempts >= MAX_AUTO_RECONNECT) {
+            if (autoReconnectTriggered || (pendingProfile != null && phase != VpnPhase.CONNECTING) ||
+                awaitingNetworkProfile != null
+            ) return false
+            if (!ReconnectPolicy.hasAttemptsRemaining(autoReconnectAttempts)) {
                 giveUp = true
                 attempt = autoReconnectAttempts
-                delay = 0L
+                generation = reconnectGeneration
+                manualDisconnectRequested = true
+                VpnSessionStore.markAutoReconnectStopped(this)
             } else {
-                autoReconnectAttempts += 1
-                attempt = autoReconnectAttempts
-                delay = if (immediate) 0L else autoReconnectBackoff(attempt)
+                autoReconnectTriggered = true
+                generation = reconnectGeneration
+                attempt = ReconnectPolicy.nextAttemptNumber(autoReconnectAttempts)
+                delay = if (immediate || !hasNetwork) 0L else autoReconnectBackoff(attempt)
+                VpnStatus.reconnecting.value = true
+                VpnStatus.reconnectAttempt.value = attempt
+                VpnStatus.reconnectMaxAttempts.value = MAX_AUTO_RECONNECT
+                VpnStatus.waitingForNetwork.value = !hasNetwork
+                VpnStatus.reconnectMessage.value = when {
+                    !hasNetwork -> "Waiting for network…"
+                    delay > 0 -> "Reconnecting in ${delay / 1000}s (attempt $attempt/$MAX_AUTO_RECONNECT)…"
+                    else -> "Reconnecting (attempt $attempt/$MAX_AUTO_RECONNECT)…"
+                }
+                VpnStatus.lastError.value = null
             }
         }
         if (giveUp) {
             LogStore.error(
                 "Automatic reconnect stopped after $MAX_AUTO_RECONNECT attempts — tap connect to retry"
             )
+            releaseRecoveryWakeLock()
             requestDisconnect(
                 "Disconnected (automatic reconnect limit reached)",
                 expectedGeneration = generation
@@ -830,8 +1238,13 @@ class BdVpnService : VpnService() {
             "Auto-reconnect $attempt/$MAX_AUTO_RECONNECT" +
                 (if (delay > 0) " in ${delay / 1000}s" else "") + ": $reason"
         )
+        ensureRecoveryWakeLock()
         requestDisconnect(
-            if (delay > 0) "$reason — reconnecting in ${delay / 1000}s" else reason,
+            when {
+                !hasNetwork -> "$reason — waiting for network"
+                delay > 0 -> "$reason — reconnecting in ${delay / 1000}s"
+                else -> "$reason — reconnecting now"
+            },
             resume = profile,
             auto = true,
             delayMs = delay,
@@ -987,35 +1400,91 @@ class BdVpnService : VpnService() {
         Thread({
             var consecutiveFailures = 0
             var firstFailureAt = 0L
+            var nextProbeAt = SystemClock.elapsedRealtime() + VERIFY_INTERVAL_MS
+            var fastModeUntil = 0L
+            var waitingForNetworkLogged = false
             try {
                 while (!s.cancelled && VpnStatus.phase.value == VpnPhase.CONNECTED) {
-                    val networkReason = s.awaitNextVerification(VERIFY_INTERVAL_MS)
+                    // Cheap structural checks run every second so a dead
+                    // Xray/SlowDNS process or stopped TUN data-path is caught
+                    // immediately rather than after a full probe interval.
+                    val networkReason = s.awaitNextVerification(STRUCTURAL_CHECK_INTERVAL_MS)
                     if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
                     if (networkReason != null) {
+                        val hasNetwork = SlowDnsProbe.hasUnderlyingNetwork(this@BdVpnService)
+                        if (!hasNetwork) {
+                            if (!waitingForNetworkLogged) {
+                                LogStore.warn(
+                                    "Underlying network lost while connected — waiting for network " +
+                                        "before any reconnect ($networkReason)"
+                                )
+                                updateNotification("Waiting for network", "No underlying network")
+                                waitingForNetworkLogged = true
+                            }
+                            VpnStatus.connectivity.value = ConnectivityState.OFFLINE
+                            VpnStatus.connectivityDetail.value =
+                                "No underlying network — waiting for network"
+                            VpnStatus.connectivityLatencyMs.value = 0
+                            VpnStatus.connectivityJitterMs.value = 0
+                            VpnStatus.connectivityProbeLossPct.value = 0
+                            VpnStatus.connectivityProbes.value = 0
+                            continue
+                        }
+                        // Give a new/handoff route a brief settle window then
+                        // probe quickly with the fast failure threshold.
                         LogStore.info(
-                            "Network change detected ($networkReason) — probing tunnel before any reconnect"
+                            "Network event ($networkReason) — probing tunnel quickly before any reconnect"
                         )
-                        // Give the new underlying route a moment to settle so a
-                        // handoff does not look like a dead tunnel.
                         try {
                             Thread.sleep(NETWORK_VERIFY_DEBOUNCE_MS)
                         } catch (_: InterruptedException) {
                             if (s.cancelled) break
                         }
                         if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
+                        consecutiveFailures = 0
+                        firstFailureAt = 0L
+                        fastModeUntil = SystemClock.elapsedRealtime() + 60_000L
+                        nextProbeAt = SystemClock.elapsedRealtime()
+                        waitingForNetworkLogged = false
+                        continue
                     }
                     val tunnelFailure = s.tunnelFailureReason()
                     if (tunnelFailure != null) {
-                        LogStore.warn("$tunnelFailure while connected — reconnecting")
+                        LogStore.warn("$tunnelFailure while connected — reconnecting immediately")
                         VpnStatus.connectivity.value = ConnectivityState.OFFLINE
                         VpnStatus.connectivityDetail.value = tunnelFailure
                         VpnStatus.connectivityLatencyMs.value = 0
                         VpnStatus.connectivityJitterMs.value = 0
                         VpnStatus.connectivityProbeLossPct.value = 0
                         VpnStatus.connectivityProbes.value = 0
-                        scheduleAutoReconnect(s.profile, tunnelFailure)
+                        scheduleAutoReconnect(s.profile, tunnelFailure, immediate = true)
                         break
                     }
+                    val now = SystemClock.elapsedRealtime()
+                    if (now < nextProbeAt) continue
+                    if (!SlowDnsProbe.hasUnderlyingNetwork(this@BdVpnService)) {
+                        // Do not spend retry attempts while Android reports no
+                        // underlying network; the network callback wakes us.
+                        if (!waitingForNetworkLogged) {
+                            LogStore.warn(
+                                "No underlying network while connected — waiting for network"
+                            )
+                            updateNotification("Waiting for network", "No underlying network")
+                            waitingForNetworkLogged = true
+                        }
+                        VpnStatus.connectivity.value = ConnectivityState.OFFLINE
+                        VpnStatus.connectivityDetail.value =
+                            "No underlying network — waiting for network"
+                        VpnStatus.connectivityLatencyMs.value = 0
+                        VpnStatus.connectivityJitterMs.value = 0
+                        VpnStatus.connectivityProbeLossPct.value = 0
+                        VpnStatus.connectivityProbes.value = 0
+                        nextProbeAt = now + FAST_RECHECK_MS
+                        continue
+                    }
+                    waitingForNetworkLogged = false
+                    val fastMode = now < fastModeUntil
+                    val probeTimeout = if (fastMode) FAST_VERIFY_TIMEOUT_MS else VERIFY_TIMEOUT_MS
                     val previousState = VpnStatus.connectivity.value
                     // Keep the last genuine ONLINE state/metrics visible while a
                     // background probe is running; only show CHECKING while we
@@ -1025,7 +1494,7 @@ class BdVpnService : VpnService() {
                     ) {
                         VpnStatus.connectivity.value = ConnectivityState.CHECKING
                     }
-                    val result = ConnectivityChecker.check(connector, VERIFY_TIMEOUT_MS) {
+                    val result = ConnectivityChecker.check(connector, probeTimeout) {
                         s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED
                     }
                     if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
@@ -1033,6 +1502,7 @@ class BdVpnService : VpnService() {
                         val hadFailures = consecutiveFailures > 0
                         consecutiveFailures = 0
                         firstFailureAt = 0L
+                        fastModeUntil = 0L
                         VpnStatus.connectivity.value = ConnectivityState.ONLINE
                         VpnStatus.connectivityDetail.value = result.detail
                         VpnStatus.connectivityLatencyMs.value = result.latencyMs
@@ -1052,19 +1522,28 @@ class BdVpnService : VpnService() {
                             )
                             updateNotification("Connected", "${s.profile.name} • ${result.latencyMs} ms")
                         }
+                        nextProbeAt = SystemClock.elapsedRealtime() + VERIFY_INTERVAL_MS
                     } else {
-                        val now = System.currentTimeMillis()
-                        if (consecutiveFailures == 0) firstFailureAt = now
+                        val failNow = SystemClock.elapsedRealtime()
+                        if (consecutiveFailures == 0) firstFailureAt = failNow
                         consecutiveFailures += 1
-                        val failingForMs = (now - firstFailureAt).coerceAtLeast(0L)
+                        val failingForMs = (failNow - firstFailureAt).coerceAtLeast(0L)
+                        val networkEvent = failNow < fastModeUntil
+                        val needed = if (networkEvent) {
+                            ReconnectPolicy.FAST_FAILURES_BEFORE_RECONNECT
+                        } else {
+                            VERIFY_FAILURES_BEFORE_RECONNECT
+                        }
                         LogStore.warn(
                             "Connectivity check failed " +
-                                "($consecutiveFailures/$VERIFY_FAILURES_BEFORE_RECONNECT, " +
+                                "($consecutiveFailures/$needed, " +
                                 "${failingForMs / 1000}s): ${result.detail}"
                         )
-                        val thresholdReached =
-                            consecutiveFailures >= VERIFY_FAILURES_BEFORE_RECONNECT &&
-                                failingForMs >= OFFLINE_GRACE_MS
+                        val thresholdReached = ReconnectPolicy.shouldReconnect(
+                            consecutiveFailures,
+                            failingForMs,
+                            networkEvent
+                        )
                         if (thresholdReached) {
                             VpnStatus.connectivity.value = ConnectivityState.OFFLINE
                             VpnStatus.connectivityDetail.value = result.detail
@@ -1088,17 +1567,32 @@ class BdVpnService : VpnService() {
                             } else {
                                 "Internet connectivity lost"
                             }
-                            if (scheduleAutoReconnect(s.profile, reason)) break
+                            val reconnectReason = if (!SlowDnsProbe.hasUnderlyingNetwork(this@BdVpnService)) {
+                                "No underlying network"
+                            } else reason
+                            if (scheduleAutoReconnect(s.profile, reconnectReason, immediate = networkEvent)) {
+                                break
+                            }
                             // Another reconnect is already in progress; keep
                             // probing instead of spinning at the threshold.
-                            consecutiveFailures = VERIFY_FAILURES_BEFORE_RECONNECT - 1
+                            consecutiveFailures = (needed - 1).coerceAtLeast(0)
+                            nextProbeAt = failNow + if (networkEvent) {
+                                FAST_RECHECK_MS
+                            } else {
+                                VERIFY_INTERVAL_MS
+                            }
                         } else {
                             // Grace period: keep the active tunnel and its last
                             // genuine state/metrics instead of flipping to a
                             // false OFFLINE on a single failed probe.
                             VpnStatus.connectivityDetail.value =
-                                "Connectivity check failed ($consecutiveFailures/" +
-                                    "$VERIFY_FAILURES_BEFORE_RECONNECT); retrying — ${result.detail}"
+                                "Connectivity check failed ($consecutiveFailures/$needed)" +
+                                    "; retrying — ${result.detail}"
+                            nextProbeAt = failNow + if (networkEvent) {
+                                FAST_RECHECK_MS
+                            } else {
+                                VERIFY_INTERVAL_MS
+                            }
                         }
                     }
                 }
@@ -1214,45 +1708,123 @@ class BdVpnService : VpnService() {
 
     private fun finalizeDisconnected() {
         if (destroyed) return
-        val next: Profile?
-        val nextAuto: Boolean
-        val nextDelay: Long
+        var next: Profile? = null
+        var nextAuto = false
+        var nextDelay = 0L
+        var cancelledAuto = false
+        var waitingForNetwork = false
         synchronized(stateLock) {
             UsageRepository.flush()
             uploadBytes.set(0)
             downloadBytes.set(0)
             resetTrafficFlows()
             clearResolverState()
-            resetConnectivityState()
-            VpnStatus.lastError.value = null
-            if (VpnStatus.phase.value == VpnPhase.DISCONNECTING) {
+            val wasDisconnecting = VpnStatus.phase.value == VpnPhase.DISCONNECTING
+            if (wasDisconnecting) {
                 VpnStatus.phase.value = VpnPhase.DISCONNECTED
             }
-            next = pendingProfile
-            nextAuto = pendingProfileAuto
-            nextDelay = pendingProfileDelayMs
+            var queued: Profile? = pendingProfile
+            val queuedAuto = pendingProfileAuto
+            val queuedDelay = pendingProfileDelayMs
+            if (queued != null && queuedAuto && (manualDisconnectRequested || destroyed ||
+                    !VpnSessionStore.isDesiredConnected(this))
+            ) {
+                cancelledAuto = true
+                queued = null
+            }
             pendingProfile = null
             pendingProfileAuto = false
             pendingProfileDelayMs = 0L
             autoReconnectTriggered = false
-            if (next != null && nextDelay > 0L) {
-                updateNotification("Reconnecting…", next.name)
-                scheduleDelayedStartLocked(next, auto = nextAuto, delayMs = nextDelay)
+            if (queued == null) {
+                VpnStatus.lastError.value = null
+                VpnStatus.resetReconnectState()
+            } else if (queuedAuto) {
+                // Keep the RECONNECTING state visible during teardown and
+                // backoff instead of flashing DISCONNECTED to the user.
+                VpnStatus.phase.value = VpnPhase.RECONNECTING
+                VpnStatus.reconnecting.value = true
+                VpnStatus.lastError.value = null
+                if (VpnStatus.reconnectAttempt.value <= 0) {
+                    VpnStatus.reconnectAttempt.value =
+                        ReconnectPolicy.nextAttemptNumber(autoReconnectAttempts)
+                }
+                VpnStatus.reconnectMaxAttempts.value = MAX_AUTO_RECONNECT
+                if (queuedDelay > 0L) {
+                    VpnStatus.reconnectMessage.value =
+                        "Reconnecting in ${queuedDelay / 1000}s (attempt ${
+                            VpnStatus.reconnectAttempt.value
+                        }/$MAX_AUTO_RECONNECT)…"
+                }
+                if (!SlowDnsProbe.hasUnderlyingNetwork(this)) {
+                    // The tunnel was torn down while offline; wait for the
+                    // network callback instead of starting an attempt that
+                    // cannot possibly verify.
+                    awaitingNetworkProfile = queued
+                    VpnStatus.waitingForNetwork.value = true
+                    VpnStatus.reconnectMessage.value = "Waiting for network…"
+                    VpnStatus.connectivity.value = ConnectivityState.OFFLINE
+                    VpnStatus.connectivityDetail.value =
+                        "No underlying network — waiting for network"
+                    updateNotification("Reconnecting…", "Waiting for network")
+                    waitingForNetwork = true
+                } else if (queuedDelay > 0L) {
+                    updateNotification("Reconnecting…", queued.name)
+                    scheduleDelayedStartLocked(queued, auto = true, delayMs = queuedDelay)
+                } else {
+                    next = queued
+                    nextAuto = true
+                    nextDelay = 0L
+                }
+            } else {
+                VpnStatus.lastError.value = null
+                next = queued
+                nextAuto = false
+                nextDelay = queuedDelay
+                if (queuedDelay > 0L) {
+                    updateNotification("Connecting…", queued.name)
+                    scheduleDelayedStartLocked(queued, auto = false, delayMs = queuedDelay)
+                }
             }
         }
+        if (cancelledAuto) {
+            LogStore.info("Automatic reconnect cancelled — VPN was manually disconnected")
+        }
+        if (waitingForNetwork) {
+            releaseRecoveryWakeLock()
+            LogStore.warn("Automatic reconnect waiting for an underlying network")
+            return
+        }
+        if (next == null && (scheduledRetryProfile != null ||
+                VpnStatus.phase.value == VpnPhase.RECONNECTING)
+        ) {
+            // Backoff timer or wait-for-network state owns the service; keep
+            // the foreground notification alive.
+            ensureRecoveryWakeLock()
+            return
+        }
         if (next != null) {
-            if (nextDelay > 0L) {
+            val target = next
+            val targetAuto = nextAuto
+            if (targetAuto && nextDelay > 0L) {
                 LogStore.info("Automatic reconnect scheduled in ${nextDelay / 1000}s")
+                ensureRecoveryWakeLock()
                 return
             }
             LogStore.info("Starting queued connection after disconnect")
-            updateNotification("Connecting…", next.name)
+            updateNotification(
+                if (targetAuto) "Reconnecting…" else "Connecting…",
+                target.name
+            )
             synchronized(stateLock) {
-                if (!destroyed && VpnStatus.phase.value == VpnPhase.DISCONNECTED) {
-                    startSessionLocked(next, auto = nextAuto)
+                if (!destroyed && (VpnStatus.phase.value == VpnPhase.DISCONNECTED ||
+                        VpnStatus.phase.value == VpnPhase.RECONNECTING)
+                ) {
+                    startSessionLocked(target, auto = targetAuto)
                 }
             }
         } else {
+            releaseRecoveryWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             cancelOngoingNotification()
             stopSelf()
@@ -1340,7 +1912,8 @@ class BdVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        LogStore.warn("VPN permission revoked by the system")
+        LogStore.warn("VPN permission revoked by the system — automatic reconnect disabled")
+        markManualDisconnect("VPN permission revoked — automatic reconnect disabled")
         requestDisconnect("Disconnected (revoked)")
     }
 
@@ -1349,9 +1922,12 @@ class BdVpnService : VpnService() {
         runCatching { SlowDnsProbe.removeNetworkListener(resolverNetworkListener) }
         runCatching { SlowDnsProbe.stopNetworkMonitoring(this) }
         val current: ConnectSession?
+        releaseRecoveryWakeLock()
         synchronized(stateLock) {
             destroyed = true
             reconnectGeneration++
+            awaitingNetworkProfile = null
+            scheduledRetryProfile = null
             pendingProfile = null
             pendingProfileAuto = false
             pendingProfileDelayMs = 0L
@@ -1371,6 +1947,7 @@ class BdVpnService : VpnService() {
         if (VpnStatus.phase.value != VpnPhase.ERROR) {
             VpnStatus.phase.value = VpnPhase.DISCONNECTED
         }
+        VpnStatus.resetReconnectState()
         stopForeground(STOP_FOREGROUND_REMOVE)
         cancelOngoingNotification()
         super.onDestroy()

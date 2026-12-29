@@ -3,7 +3,7 @@ package com.bdallnet.vpn.vpn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-enum class VpnPhase { DISCONNECTED, CONNECTING, CONNECTED, DISCONNECTING, ERROR }
+enum class VpnPhase { DISCONNECTED, CONNECTING, CONNECTED, DISCONNECTING, RECONNECTING, ERROR }
 
 /** Result of the real HTTP connectivity probe carried through the tunnel. */
 enum class ConnectivityState { UNKNOWN, CHECKING, ONLINE, OFFLINE }
@@ -35,6 +35,16 @@ object VpnStatus {
     val connectivityProbeLossPct = MutableStateFlow(0)
     /** Number of real probes behind the latency/jitter/loss values. */
     val connectivityProbes = MutableStateFlow(0)
+    /** True while an automatic reconnect is scheduled/connecting/waiting. */
+    val reconnecting = MutableStateFlow(false)
+    /** Current automatic reconnect attempt (1-based), 0 when not reconnecting. */
+    val reconnectAttempt = MutableStateFlow(0)
+    /** Maximum automatic attempts in the current failure streak. */
+    val reconnectMaxAttempts = MutableStateFlow(ReconnectPolicy.MAX_AUTO_RECONNECT)
+    /** Accurate user-facing status for the reconnect/wait-for-network state. */
+    val reconnectMessage = MutableStateFlow("")
+    /** True while the tunnel is waiting for an underlying network to return. */
+    val waitingForNetwork = MutableStateFlow(false)
 
     fun reset() {
         phase.value = VpnPhase.DISCONNECTED
@@ -55,5 +65,14 @@ object VpnStatus {
         connectivityJitterMs.value = 0
         connectivityProbeLossPct.value = 0
         connectivityProbes.value = 0
+        resetReconnectState()
+    }
+
+    fun resetReconnectState() {
+        reconnecting.value = false
+        reconnectAttempt.value = 0
+        reconnectMaxAttempts.value = ReconnectPolicy.MAX_AUTO_RECONNECT
+        reconnectMessage.value = ""
+        waitingForNetwork.value = false
     }
 }
