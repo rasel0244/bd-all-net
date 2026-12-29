@@ -55,6 +55,16 @@ class Tun2Socks(
         const val MAX_RECV_QUEUE = 1024 * 1024
         const val MAX_IN_FLIGHT = 4 * 1024 * 1024
         const val OOO_LIMIT = 256 * 1024
+        // Initial download credit before ACK progress proves the local peer
+        // is draining. It doubles on each ACK progress event (or grows by the
+        // acknowledged bytes when larger) up to MAX_IN_FLIGHT / peer window,
+        // so short transfers are not throttled while a large initial burst
+        // cannot pile megabytes into the local TUN peer.
+        const val INITIAL_SEND_ALLOWANCE = 256 * 1024
+        // Recycle full-MSS receive segments after the transmit pump copies
+        // them into its batch buffer; bounded so slow/idle flows retain no
+        // meaningful memory.
+        const val SEGMENT_POOL_LIMIT = 32
 
         /**
          * Order TCP sequence numbers with 32-bit wrap-around. A plain
@@ -85,10 +95,21 @@ class Tun2Socks(
     private val tunIn = FileInputStream(tun.fileDescriptor)
     private val tunOut = FileOutputStream(tun.fileDescriptor)
     private val writeLock = Any()
-    // Reused packet assembly buffer for the hot TCP download path. All
-    // access happens while holding writeLock, so every packet is fully built
-    // and written to the TUN device before the next one can touch it.
+    // Shared sizing template retained for the existing packet-buffer field.
+    // Hot-path packet assembly uses the per-thread buffers below so headers
+    // and checksums are built outside writeLock and the lock covers only the
+    // TUN write itself. Each buffer is owned by one writer thread.
     private var txBuffer = ByteArray(maxOf(mtu + 128, 2048))
+    @Volatile private var txBufferLocal: ThreadLocal<ByteArray>? = null
+
+    private fun txThreadBuffer(): ThreadLocal<ByteArray> {
+        txBufferLocal?.let { return it }
+        val created = object : ThreadLocal<ByteArray>() {
+            override fun initialValue(): ByteArray = ByteArray(maxOf(txBuffer.size, 2048))
+        }
+        txBufferLocal = created
+        return created
+    }
 
     private val running = AtomicBoolean(false)
     private val sessions = ConcurrentHashMap<TcpKey, TcpSession>()
@@ -451,55 +472,59 @@ class Tun2Socks(
         val tcpHdrLen = 20 + optLen
         val len = 20 + tcpHdrLen + payload.size
         try {
+            val tl = txThreadBuffer()
+            var p = tl.get()!!
+            if (len > p.size) {
+                p = ByteArray(len)
+                tl.set(p)
+            }
+            p[0] = 0x45
+            p[1] = 0
+            p[2] = ((len shr 8) and 0xFF).toByte()
+            p[3] = (len and 0xFF).toByte()
+            val id = ipId.getAndIncrement() and 0xFFFF
+            p[4] = ((id shr 8) and 0xFF).toByte()
+            p[5] = (id and 0xFF).toByte()
+            p[6] = 0x40
+            p[7] = 0
+            p[8] = 64
+            p[9] = PROTO_TCP.toByte()
+            srcIp.copyInto(p, 12)
+            dstIp.copyInto(p, 16)
+            // Reused buffer: clear both checksum fields before computing
+            // them so stale bytes from the previous packet are not summed.
+            p[10] = 0
+            p[11] = 0
+            val ipSum = ipChecksum(p, 20)
+            p[10] = ((ipSum shr 8) and 0xFF).toByte()
+            p[11] = (ipSum and 0xFF).toByte()
+
+            p[20] = ((srcPort shr 8) and 0xFF).toByte()
+            p[21] = (srcPort and 0xFF).toByte()
+            p[22] = ((dstPort shr 8) and 0xFF).toByte()
+            p[23] = (dstPort and 0xFF).toByte()
+            putU32(p, 24, seq)
+            putU32(p, 28, ack)
+            p[32] = ((tcpHdrLen / 4) shl 4).toByte()
+            p[33] = flags.toByte()
+            val win = window.coerceIn(0, 65535)
+            p[34] = ((win shr 8) and 0xFF).toByte()
+            p[35] = (win and 0xFF).toByte()
+            p[38] = 0
+            p[39] = 0
+            p[36] = 0
+            p[37] = 0
+            if (options != null) options.copyInto(p, 40)
+            if (payload.isNotEmpty()) payload.copyInto(p, 40 + optLen)
+
+            val sum = tcpChecksum(p, 20, tcpHdrLen + payload.size)
+            p[36] = ((sum shr 8) and 0xFF).toByte()
+            p[37] = (sum and 0xFF).toByte()
+
+            // Only the actual TUN write stays serialized; packet assembly is
+            // independent per writer so concurrent ACKs/download segments do
+            // not queue behind checksum/copy work under one global lock.
             synchronized(writeLock) {
-                var p = txBuffer
-                if (len > p.size) {
-                    p = ByteArray(len)
-                    txBuffer = p
-                }
-                p[0] = 0x45
-                p[1] = 0
-                p[2] = ((len shr 8) and 0xFF).toByte()
-                p[3] = (len and 0xFF).toByte()
-                val id = ipId.getAndIncrement() and 0xFFFF
-                p[4] = ((id shr 8) and 0xFF).toByte()
-                p[5] = (id and 0xFF).toByte()
-                p[6] = 0x40
-                p[7] = 0
-                p[8] = 64
-                p[9] = PROTO_TCP.toByte()
-                srcIp.copyInto(p, 12)
-                dstIp.copyInto(p, 16)
-                // Reused buffer: clear both checksum fields before computing
-                // them so stale bytes from the previous packet are not summed.
-                p[10] = 0
-                p[11] = 0
-                val ipSum = ipChecksum(p, 20)
-                p[10] = ((ipSum shr 8) and 0xFF).toByte()
-                p[11] = (ipSum and 0xFF).toByte()
-
-                p[20] = ((srcPort shr 8) and 0xFF).toByte()
-                p[21] = (srcPort and 0xFF).toByte()
-                p[22] = ((dstPort shr 8) and 0xFF).toByte()
-                p[23] = (dstPort and 0xFF).toByte()
-                putU32(p, 24, seq)
-                putU32(p, 28, ack)
-                p[32] = ((tcpHdrLen / 4) shl 4).toByte()
-                p[33] = flags.toByte()
-                val win = window.coerceIn(0, 65535)
-                p[34] = ((win shr 8) and 0xFF).toByte()
-                p[35] = (win and 0xFF).toByte()
-                p[38] = 0
-                p[39] = 0
-                p[36] = 0
-                p[37] = 0
-                if (options != null) options.copyInto(p, 40)
-                if (payload.isNotEmpty()) payload.copyInto(p, 40 + optLen)
-
-                val sum = tcpChecksum(p, 20, tcpHdrLen + payload.size)
-                p[36] = ((sum shr 8) and 0xFF).toByte()
-                p[37] = (sum and 0xFF).toByte()
-
                 tunOut.write(p, 0, len)
             }
             // Actual TUN interface counter: every byte successfully written to
@@ -567,6 +592,10 @@ class Tun2Socks(
         val unacked = ArrayDeque<Sent>()
         val outQueue = LinkedBlockingQueue<ByteArray>()
         val queuedBytes = AtomicInteger(0)
+        // Guarded by unacked. Starts at INITIAL_SEND_ALLOWANCE and grows on
+        // ACK progress so sustained flows reach the full peer window.
+        private var sendAllowance = 0L
+        private val segmentPool = ArrayDeque<ByteArray>()
         @Volatile var stream: Duplex? = null
         @Volatile private var lastAdvertisedAvail = MAX_RECV_QUEUE
         private val pumpsStarted = AtomicBoolean(false)
@@ -599,6 +628,26 @@ class Tun2Socks(
             lastAdvertisedAvail = avail
             return if (ourShift == 0) avail.coerceAtMost(65535) else (avail shr ourShift).coerceAtMost(65535)
         }
+
+        private fun takeSegment(len: Int): ByteArray {
+            if (len == segMss) {
+                synchronized(segmentPool) {
+                    val pooled: ByteArray? = segmentPool.pollFirst()
+                    if (pooled != null) return pooled
+                }
+            }
+            return ByteArray(len)
+        }
+
+        private fun recycleSegment(segment: ByteArray) {
+            if (segment.size != segMss) return
+            synchronized(segmentPool) {
+                if (segmentPool.size < SEGMENT_POOL_LIMIT) segmentPool.addLast(segment)
+            }
+        }
+
+        private fun initialSendAllowance(): Long =
+            minOf(MAX_IN_FLIGHT.toLong(), maxOf(INITIAL_SEND_ALLOWANCE.toLong(), segMss.toLong() * 4))
 
         fun sendSynAck() {
             val opts = synOptions
@@ -677,6 +726,7 @@ class Tun2Socks(
                             }
                             chunk.copyInto(writeBatch, total)
                             total += chunk.size
+                            recycleSegment(chunk)
                             if (total >= writeBatch.size) break
                             chunk = outQueue.poll() ?: break
                         }
@@ -778,6 +828,20 @@ class Tun2Socks(
                     // on the very next timer tick and be retransmitted even
                     // though the connection is making progress.
                     lastProgressAt = now
+                    // Grow the send allowance on ACK progress (at least
+                    // doubling per progress event, or by acknowledged bytes
+                    // when larger) so a large peer window ramps to the full
+                    // window within a handful of ACKs while capping the
+                    // initial local burst. Once at MAX_IN_FLIGHT this branch
+                    // is a single comparison and adds no per-ACK overhead.
+                    // No shrink-on-loss behavior is added.
+                    if (sendAllowance < MAX_IN_FLIGHT) {
+                        val currentAllowance =
+                            if (sendAllowance <= 0L) initialSendAllowance() else sendAllowance
+                        val ackedBytes = (ack - previousUna) and SEQ_MASK
+                        val grown = maxOf(currentAllowance + ackedBytes, currentAllowance * 2)
+                        sendAllowance = if (grown > MAX_IN_FLIGHT) MAX_IN_FLIGHT.toLong() else grown
+                    }
                 } else if (pureAck && ack == sndUna &&
                     previousWindow == scaledWindow && unacked.isNotEmpty()
                 ) {
@@ -837,7 +901,13 @@ class Tun2Socks(
             // Check capacity before copying a slice so a rejected OOO drain
             // does not allocate a throwaway array.
             if (queuedBytes.get() + len > MAX_RECV_QUEUE) return false
-            return enqueueOwned(data.copyOfRange(start, start + len))
+            val copy = takeSegment(len)
+            System.arraycopy(data, start, copy, 0, len)
+            if (!enqueueOwned(copy)) {
+                recycleSegment(copy)
+                return false
+            }
+            return true
         }
 
         private fun drainOutOfOrderLocked(): Boolean {
@@ -849,6 +919,7 @@ class Tun2Socks(
                 if (seqLE(end, rcvNxt)) {
                     ooo.pollFirstEntry()
                     oooBytes -= data.size
+                    recycleSegment(data)
                     continue
                 }
                 if (s != rcvNxt) return true
@@ -861,6 +932,9 @@ class Tun2Socks(
                         oooBytes += data.size
                         return false
                     }
+                    // A partial overlap was copied into a new pooled segment;
+                    // the buffered original is no longer referenced.
+                    if (skip > 0) recycleSegment(data)
                 } else {
                     ooo[s] = data
                     oooBytes += data.size
@@ -922,7 +996,9 @@ class Tun2Socks(
                 ) {
                     val segKey = java.lang.Long.valueOf(segSeq)
                     if (!ooo.containsKey(segKey)) {
-                        ooo[segKey] = p.copyOfRange(segStart, segStart + segLen)
+                        val copy = takeSegment(segLen)
+                        System.arraycopy(p, segStart, copy, 0, segLen)
+                        ooo[segKey] = copy
                         oooBytes += segLen
                     }
                 }
@@ -930,10 +1006,13 @@ class Tun2Socks(
                 // Check capacity before copying so a segment rejected by a
                 // full receive queue allocates nothing; the sender will retry
                 // once the window opens.
-                val copy = p.copyOfRange(segStart, segStart + segLen)
+                val copy = takeSegment(segLen)
+                System.arraycopy(p, segStart, copy, 0, segLen)
                 if (enqueueOwned(copy)) {
                     if (ooo.isNotEmpty()) drainOutOfOrderLocked()
                     maybeConsumePendingFinLocked()
+                } else {
+                    recycleSegment(copy)
                 }
                 // Receive queue full: do not advance rcvNxt, sender will retry
                 // after the window opens and the pump retries drain.
@@ -999,7 +1078,10 @@ class Tun2Socks(
                 synchronized(unacked) {
                     val stallStart = System.currentTimeMillis()
                     while (running.get() && !closed) {
-                        val win = minOf(peerWindow.toLong(), MAX_IN_FLIGHT.toLong())
+                        val allowance = if (sendAllowance <= 0L) {
+                            initialSendAllowance().also { sendAllowance = it }
+                        } else sendAllowance
+                        val win = minOf(peerWindow.toLong(), allowance, MAX_IN_FLIGHT.toLong())
                         val room = win - inFlight()
                         if (room > 0) {
                             sendLen = minOf(segMss.toLong(), room, (limit - offset).toLong()).toInt()

@@ -30,8 +30,10 @@ import kotlin.math.max
  * (SSH over the tunnel for SlowDNS profiles, temporary Xray SOCKS for
  * VLESS/VMess/Trojan profiles that use a DNSTT tunnel), then measures:
  *
- *  - download throughput: real HTTP GET of [BENCH_DOWNLOAD_BYTES] from
- *    speed.cloudflare.com through the tunnelled stream;
+ *  - download throughput: real HTTP GETs of [BENCH_DOWNLOAD_CHUNK_BYTES]
+ *    from speed.cloudflare.com through the tunnelled stream, accumulated for
+ *    at least [BENCH_DOWNLOAD_SAMPLE_MS] per sample (two samples) so sustained
+ *    RX is measured instead of only a tiny burst;
  *  - upload throughput: real HTTP POST of [BENCH_UPLOAD_BYTES] to
  *    speed.cloudflare.com/__up through the tunnelled stream;
  *  - latency and jitter: repeated real HTTP requests to cp.cloudflare.com
@@ -53,7 +55,8 @@ object SlowDnsBenchmark {
     private const val PREFS = "bd_slowdns_benchmark"
     private const val BENCH_VERSION = 1
 
-    private const val BENCH_DOWNLOAD_BYTES = 128 * 1024
+    private const val BENCH_DOWNLOAD_CHUNK_BYTES = 128 * 1024
+    private const val BENCH_DOWNLOAD_SAMPLE_MS = 5_000L
     private const val BENCH_DOWNLOAD_SAMPLES = 2
     private const val BENCH_UPLOAD_BYTES = 32 * 1024
     private const val BENCH_UPLOAD_SAMPLES = 2
@@ -418,7 +421,7 @@ object SlowDnsBenchmark {
             signal.throwIfCancelled()
             attempts++
             try {
-                val (bytes, elapsedNs) = downloadOnce(connector, BENCH_DOWNLOAD_BYTES)
+                val (bytes, elapsedNs) = downloadSustainedSample(connector, signal)
                 downloadSamples += (bytes * 1_000_000_000L) / elapsedNs.coerceAtLeast(1_000_000L)
             } catch (t: Throwable) {
                 if (signal.isCancelled || t is ConnectionCancelledException) {
@@ -489,6 +492,31 @@ object SlowDnsBenchmark {
         } finally {
             runCatching { duplex.close() }
         }
+    }
+
+    /**
+     * Measure sustained tunnel RX for at least [BENCH_DOWNLOAD_SAMPLE_MS].
+     * Each chunk is a normal closed HTTP GET (the speed endpoint generates a
+     * fixed byte range) and the loop keeps the sample window long enough to
+     * expose burst-to-sustained changes instead of timing only one small
+     * transfer. Chunks are 64 KiB so the sample cannot overshoot the window
+     * by much even on a slow mobile path (at 20 KB/s a single 128 KiB chunk
+     * is about 6.4 s, and faster paths finish the 5 s window in several
+     * chunks).
+     */
+    private fun downloadSustainedSample(
+        connector: ProxyConnector,
+        signal: CancellationSignal
+    ): Pair<Long, Long> {
+        val started = System.nanoTime()
+        var total = 0L
+        do {
+            signal.throwIfCancelled()
+            val (bytes, _) = downloadOnce(connector, BENCH_DOWNLOAD_CHUNK_BYTES)
+            total += bytes
+        } while ((System.nanoTime() - started) / 1_000_000L < BENCH_DOWNLOAD_SAMPLE_MS)
+        val elapsed = (System.nanoTime() - started).coerceAtLeast(1_000_000L)
+        return total to elapsed
     }
 
     private fun downloadOnce(

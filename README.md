@@ -98,9 +98,11 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.82-release.apk`, 89,827,315 bytes,
-SHA-256 `63d30fdd5c3ccba0b06599bacb1f9ee2a7377d212efd89620b62366cc396827d`
-(versionCode 83 / versionName 1.0.82); prior artifacts including
+`bd-all-net-1.0.83-release.apk`, 89,829,783 bytes,
+SHA-256 `973d24646e5ffac112b8897be1be2d4c45fdb596a6896a2d6eca43ba7e06c548`
+(versionCode 84 / versionName 1.0.83); prior artifacts including
+`bd-all-net-1.0.82-release.apk` (89,827,315 bytes,
+SHA-256 `63d30fdd5c3ccba0b06599bacb1f9ee2a7377d212efd89620b62366cc396827d`),
 `bd-all-net-1.0.81-release.apk` (89,826,271 bytes,
 SHA-256 `69a574f2d97def4fca84d3a6264681b1866253812701963f319a4bf8f55c0582`),
 `bd-all-net-1.0.80-release.apk` (89,819,883 bytes,
@@ -118,6 +120,23 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.83 final optimized release:
+- Integrates all verified Phase 1–6 optimizations: Phase 4 TUN/DNS work,
+  Phase 6 sustained-throughput changes (`Tun2Socks` adaptive send allowance
+  256 KiB initial ramp to `MAX_IN_FLIGHT` on ACK progress, reduced `writeLock`
+  scope with per-thread packet assembly, bounded full-MSS receive segment
+  reuse and 1 MiB queue/backpressure preservation, and `SlowDnsBenchmark`
+  5-second sustained download sampling). Preserves VLESS WS TLS/NonTLS,
+  SlowDNS RX/VX/FT/AUTO/HC, VMess, DNSTT, Trojan, DNS, MTU, UI, import/export,
+  locked configs and app settings; no protocol behavior changes, no
+  speculative TCP/MTU/timeout tuning, no mux default change. `lintRelease`
+  0 errors/24 warnings; existing host-JVM regression harnesses 148/0 plus
+  `Phase6Harness` (host JVM only); APK v2 signature unchanged certificate
+  `acfc3a7c…62d7d`; package `com.bdallnet.vpn`, versionCode 84 /
+  versionName 1.0.83, universal arm64-v8a + armeabi-v7a verified.
+  Real-device sustained VLESS/SlowDNS benchmarks and VPS telemetry remain
+  NOT VERIFIED (no ADB/VPS access); no real-world speed gain is claimed.
 
 v1.0.82 performance optimization release:
 - Integrates all v1.0.80 and v1.0.81 stability/DNS fixes plus the Phase 4
