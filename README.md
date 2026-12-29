@@ -127,6 +127,27 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
 
+v1.0.86 latest-release metadata fix (2026-12-29, no app code/APK change):
+- Root cause of "published v1.0.86 but app reports v1.0.85": the v1.0.86
+  release was published non-draft/non-prerelease, and its attached
+  `latest.json` was correct (versionName 1.0.86, versionCode 87, APK URL,
+  SHA-256 f39d2eb3…), but GitHub's `/releases/latest` pointer still resolved
+  to v1.0.85 because `make_latest=true` was sent in the same PATCH that left
+  draft state. The updater's manifest URL
+  (`releases/latest/download/latest.json`) and API fallback both follow that
+  pointer, so they returned the v1.0.85 manifest.
+- Fixed metadata: v1.0.86 release (id 502131313) explicitly PATCHed with
+  `make_latest=true`; `/releases/latest` now resolves to v1.0.86 and
+  `releases/latest/download/latest.json` serves versionName 1.0.86 /
+  versionCode 87 / SHA-256 `f39d2eb3aa5983d643bca94af65291b1f0947845ec71ad950c46c623aade2597`.
+- Prevention: `.github/workflows/release.yml` now marks `make_latest=true` in
+  a separate PATCH after publishing, verifies `/releases/latest` points at the
+  new tag, and runs new `tools/verify-latest-release.py` (checks latest tag,
+  attached manifest/APK size+SHA-256 digest/URL, schema and versionCode).
+  Local stale generated `release-assets/latest.json` was refreshed from
+  `dist/latest.json`. No app code, protocols, TLS options, auto-reconnect,
+  signing identity or package name changed.
+
 v1.0.86 VLESS/VMess advanced TLS options release:
 - Server Add/Edit now exposes TLS Fingerprint (uTLS), ALPN, TLS SNI,
   WebSocket Host, Allow Insecure and Multiplexing for VLESS and VMess.

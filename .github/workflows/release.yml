@@ -635,11 +635,45 @@ jobs:
             expected_prerelease=true
           else
             if ! api_call PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-              -F draft=false -F prerelease=false -F make_latest=true; then
+              -F draft=false -F prerelease=false; then
               report_api_failure "Publishing release $TAG (id $RELEASE_ID)"
               exit 1
             fi
             expected_prerelease=false
+            # GitHub can ignore make_latest on the same PATCH that leaves draft
+            # state, leaving /releases/latest on the previous tag. Mark latest
+            # explicitly in a separate PATCH after the release is public.
+            if ! api_call PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
+              -F make_latest=true; then
+              report_api_failure "Marking release $TAG (id $RELEASE_ID) as latest"
+              exit 1
+            fi
+            latest_verified=false
+            for attempt in 1 2 3 4 5; do
+              if api_call GET "repos/$REPOSITORY/releases/latest"; then
+                if python3 - "$API_BODY" "$TAG" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          if data.get("tag_name") != sys.argv[2] or data.get("draft") is not False:
+              raise SystemExit(1)
+          PY
+                then
+                  latest_verified=true
+                  break
+                fi
+              fi
+              sleep 2
+            done
+            if [ "$latest_verified" != "true" ]; then
+              echo "GitHub /releases/latest does not point at $TAG after publish; refusing to finish." >&2
+              exit 1
+            fi
+            # Restore release body for the post-publish checks below.
+            if ! refresh_release; then
+              report_api_failure "Refreshing release $TAG (id $RELEASE_ID) after publish"
+              exit 1
+            fi
+            cp "$WORK/release.json" "$API_BODY"
           fi
           python3 - "$API_BODY" "$TAG" "$expected_prerelease" <<'PY'
           import json, sys
@@ -652,6 +686,22 @@ jobs:
               raise SystemExit("Published prerelease flag mismatch")
           PY
           echo "Release $TAG ready: uploaded $UPLOADED asset(s), replaced $REPLACED asset(s), skipped $SKIPPED matching asset(s); all remote assets verified."
+
+      - name: Verify latest release metadata resolves to this build
+        if: ${{ !contains(steps.version.outputs.version, '-') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          python3 tools/verify-latest-release.py \
+            --repository "$REPOSITORY" \
+            --expected-tag "$TAG" \
+            --expected-version-code "$VERSION_CODE" \
+            --apk app/build/outputs/apk/release/app-release.apk
 
       - name: Remove temporary signing material
         if: always()
