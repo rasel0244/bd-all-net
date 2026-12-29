@@ -1610,9 +1610,13 @@ class BdVpnService : VpnService() {
      * throughput. A server that rejects mux triggers the verifier fallback,
      * which disables it for that profile/server and reconnects.
      */
-    private fun useXrayMultiplex(profile: Profile): Boolean =
-        (profile.protocol == Protocol.VLESS || profile.protocol == Protocol.VMESS) &&
-            xrayMultiplexDisabledKey != profileKey(profile)
+    private fun useXrayMultiplex(profile: Profile): Boolean {
+        if (profile.protocol != Protocol.VLESS && profile.protocol != Protocol.VMESS) return false
+        if (xrayMultiplexDisabledKey == profileKey(profile)) return false
+        // null = legacy profile saved before explicit multiplex control: keep
+        // the previous ON-by-default behavior unless auto-disabled above.
+        return profile.resolvedMultiplex()
+    }
 
     private fun establishInterface(): ParcelFileDescriptor? {
         val builder = Builder()

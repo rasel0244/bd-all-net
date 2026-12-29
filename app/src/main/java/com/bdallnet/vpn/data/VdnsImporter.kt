@@ -276,6 +276,22 @@ object VdnsImporter {
         if (protocol.usesXray && tls && sni.isBlank()) {
             throw VdnsException("TLS requires an SNI server name")
         }
+        val fingerprint = Profile.normalizeTlsFingerprint(
+            o.str("tlsFingerprint").ifBlank { o.str("fp") }
+        )
+        if (!Profile.tlsFingerprintSupported(fingerprint)) {
+            throw VdnsException("unsupported TLS fingerprint '$fingerprint'")
+        }
+        val alpn = Profile.normalizeAlpn(o.str("alpn"))
+        if (!Profile.alpnSupported(alpn)) {
+            throw VdnsException("unsupported ALPN '$alpn' (supported: http/1.1, h2, h2,http/1.1)")
+        }
+        val allowInsecure = o.bool("allowInsecure", false) || o.bool("insecure", false)
+        val multiplex = if (o.has("multiplex") && !o.isNull("multiplex")) {
+            Profile.parseOptionalBoolean(o.opt("multiplex"))
+        } else {
+            null
+        }
         val vmessSecurity = if (protocol == Protocol.VMESS) {
             val parsedSecurity = o.str("security").lowercase(Locale.ROOT).ifBlank { "auto" }
             if (parsedSecurity !in VMESS_SECURITY) {
@@ -377,6 +393,10 @@ object VdnsImporter {
             sni = sni,
             wsPath = wsPath,
             wsHost = sni,
+            tlsFingerprint = fingerprint,
+            alpn = alpn,
+            allowInsecure = allowInsecure,
+            multiplex = multiplex,
             alterId = alterId,
             vmessSecurity = vmessSecurity,
             dnsDomain = nsDomain,
@@ -451,6 +471,10 @@ object VdnsImporter {
         profile.sni.trim().lowercase(Locale.ROOT),
         profile.wsPath.trim(),
         profile.wsHost.trim().lowercase(Locale.ROOT),
+        Profile.normalizeTlsFingerprint(profile.tlsFingerprint),
+        Profile.normalizeAlpn(profile.alpn),
+        profile.allowInsecure.toString(),
+        (profile.multiplex?.toString() ?: "legacy"),
         profile.alterId.toString(),
         profile.dnsDomain.trim().trimEnd('.').lowercase(Locale.ROOT),
         SlowDnsSupport.normalizePubkey(profile.publicKey).lowercase(Locale.ROOT),

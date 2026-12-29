@@ -182,9 +182,31 @@ data class Profile(
     /** Original encrypted `.bd` file name, kept separate from the profile name. */
     val lockFileName: String = "",
     /** SHA-256 fingerprint of the encrypted `.bd` backup that imported this entry. */
-    val lockBackupFingerprint: String = ""
+    val lockBackupFingerprint: String = "",
+    /**
+     * Optional uTLS fingerprint for TLS ("chrome", "firefox", ...).
+     * Blank or "none" keeps the default Go TLS fingerprint.
+     */
+    val tlsFingerprint: String = "",
+    /**
+     * Optional TLS ALPN list ("http/1.1", "h2" or "h2,http/1.1").
+     * Blank preserves the legacy behavior (http/1.1 for WebSocket only).
+     */
+    val alpn: String = "",
+    /** Allow invalid/self-signed TLS certificates. Off by default. */
+    val allowInsecure: Boolean = false,
+    /**
+     * Explicit Xray multiplex setting for VLESS/VMess.
+     * null means "legacy behavior" (enabled unless auto-disabled for this
+     * server) so profiles saved before v1.0.86 are unchanged; new profiles
+     * store false (OFF).
+     */
+    val multiplex: Boolean? = null
 ) {
     val address: String get() = server.trim()
+
+    /** Effective multiplex state for VLESS/VMess; legacy null keeps ON. */
+    fun resolvedMultiplex(): Boolean = multiplex ?: true
 
     /** Safe visible backup-file label for a locked entry (never a server name). */
     val lockedFileLabel: String
@@ -238,6 +260,10 @@ data class Profile(
         put("sni", sni)
         put("wsPath", wsPath)
         put("wsHost", wsHost)
+        if (tlsFingerprint.isNotBlank()) put("tlsFingerprint", tlsFingerprint)
+        if (alpn.isNotBlank()) put("alpn", alpn)
+        if (allowInsecure) put("allowInsecure", true)
+        multiplex?.let { put("multiplex", it) }
         put("alterId", alterId)
         put("vmessSecurity", vmessSecurity)
         put("dnsDomain", dnsDomain)
@@ -260,9 +286,46 @@ data class Profile(
     companion object {
         private const val DAY_MS = 24L * 60L * 60L * 1000L
 
+        val TLS_FINGERPRINT_CHOICES: List<String> = listOf(
+            "none", "chrome", "firefox", "safari", "ios", "android", "edge",
+            "360", "qq", "random", "randomized"
+        )
+
+        val ALPN_CHOICES: List<String> = listOf("http/1.1", "h2", "h2,http/1.1")
+
+        /** Lower-case fingerprint; blank stays blank (legacy default). */
+        fun normalizeTlsFingerprint(raw: String?): String =
+            raw?.trim()?.lowercase(java.util.Locale.ROOT).orEmpty()
+
+        /** Canonical comma-separated ALPN list; blank stays blank (legacy default). */
+        fun normalizeAlpn(raw: String?): String =
+            raw.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(",")
+
+        fun tlsFingerprintSupported(raw: String?): Boolean {
+            val value = normalizeTlsFingerprint(raw)
+            return value.isEmpty() || value in TLS_FINGERPRINT_CHOICES
+        }
+
+        fun alpnSupported(raw: String?): Boolean {
+            val value = normalizeAlpn(raw)
+            if (value.isEmpty()) return true
+            return value.split(',').all { it == "http/1.1" || it == "h2" }
+        }
+
+        fun parseOptionalBoolean(raw: Any?): Boolean? = when (raw) {
+            is Boolean -> raw
+            is String -> when (raw.trim().lowercase(java.util.Locale.ROOT)) {
+                "true", "on", "1", "yes" -> true
+                "false", "off", "0", "no" -> false
+                else -> null
+            }
+            else -> null
+        }
+
         fun fromJson(o: JSONObject): Profile {
             val resolver = o.optString("resolver")
             val modeRaw = o.optString("resolverMode")
+            val multiplex = parseOptionalBoolean(o.opt("multiplex"))
             return Profile(
             id = o.optString("id", UUID.randomUUID().toString()),
             name = o.optString("name"),
@@ -277,6 +340,12 @@ data class Profile(
             sni = o.optString("sni"),
             wsPath = o.optString("wsPath"),
             wsHost = o.optString("wsHost"),
+            tlsFingerprint = normalizeTlsFingerprint(
+                o.optString("tlsFingerprint").ifBlank { o.optString("fp") }
+            ),
+            alpn = normalizeAlpn(o.optString("alpn")),
+            allowInsecure = o.optBoolean("allowInsecure", false) || o.optBoolean("insecure", false),
+            multiplex = multiplex,
             alterId = o.optInt("alterId", 0),
             vmessSecurity = o.optString("vmessSecurity", "auto").ifBlank { "auto" },
             dnsDomain = o.optString("dnsDomain"),

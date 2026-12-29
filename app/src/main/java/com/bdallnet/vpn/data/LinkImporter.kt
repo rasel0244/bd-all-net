@@ -123,8 +123,24 @@ object LinkImporter {
         val sni = uri.getQueryParameter("sni")?.trim().orEmpty()
         val wsHost = uri.getQueryParameter("host")?.trim().orEmpty()
         val path = uri.getQueryParameter("path")?.trim().orEmpty()
+        val fingerprint = Profile.normalizeTlsFingerprint(
+            uri.getQueryParameter("fp")?.ifBlank { null }
+                ?: uri.getQueryParameter("fingerprint")
+        )
+        val alpn = Profile.normalizeAlpn(uri.getQueryParameter("alpn"))
+        val allowInsecure = parseBoolFlag(
+            uri.getQueryParameter("allowInsecure")
+                ?: uri.getQueryParameter("allow_insecure")
+                ?: uri.getQueryParameter("insecure")
+        )
         val fragment = htmlUnescape(uri.fragment?.trim().orEmpty())
 
+        if (!Profile.tlsFingerprintSupported(fingerprint)) {
+            throw VdnsException("unsupported TLS fingerprint '$fingerprint'")
+        }
+        if (!Profile.alpnSupported(alpn)) {
+            throw VdnsException("unsupported ALPN '$alpn' (supported: http/1.1, h2, h2,http/1.1)")
+        }
         if (security == "reality") {
             throw VdnsException("Reality links are not supported by this build (use WS TLS or WS NonTLS)")
         }
@@ -169,6 +185,10 @@ object LinkImporter {
                 sni = effectiveSni,
                 wsPath = wsPath,
                 wsHost = effectiveWsHost,
+                tlsFingerprint = fingerprint,
+                alpn = alpn,
+                allowInsecure = allowInsecure,
+                multiplex = false,
                 dnsDomain = meta.nameserver.ifBlank { meta.host },
                 publicKey = meta.publicKey.lowercase(Locale.ROOT),
                 resolverMode = ResolverMode.AUTO,
@@ -190,6 +210,10 @@ object LinkImporter {
             sni = effectiveSni,
             wsPath = wsPath,
             wsHost = effectiveWsHost,
+            tlsFingerprint = fingerprint,
+            alpn = alpn,
+            allowInsecure = allowInsecure,
+            multiplex = false,
             remark = "Imported link"
         )
     }
@@ -299,6 +323,19 @@ object LinkImporter {
         val alterId = json.optString("aid", "0").trim().toIntOrNull() ?: json.optInt("aid", 0)
         if (alterId !in 0..65535) throw VdnsException("invalid alterId $alterId")
         val name = json.optString("ps", "").trim()
+        val fingerprint = Profile.normalizeTlsFingerprint(
+            json.optString("fp", "").ifBlank { json.optString("fingerprint", "") }
+        )
+        val alpn = Profile.normalizeAlpn(json.optString("alpn", ""))
+        val allowInsecure = parseBoolFlag(
+            json.optString("allowInsecure", "").ifBlank { json.optString("insecure", "") }
+        )
+        if (!Profile.tlsFingerprintSupported(fingerprint)) {
+            throw VdnsException("unsupported TLS fingerprint '$fingerprint'")
+        }
+        if (!Profile.alpnSupported(alpn)) {
+            throw VdnsException("unsupported ALPN '$alpn' (supported: http/1.1, h2, h2,http/1.1)")
+        }
         val wsPath = if (network == "ws") path.ifBlank { "/" } else ""
         val effectiveSni = if (tls) sni.ifBlank { wsHost.ifBlank { host } } else sni
         val effectiveWsHost = if (network == "ws") wsHost.ifBlank { sni.ifBlank { host } } else ""
@@ -321,6 +358,10 @@ object LinkImporter {
                 sni = effectiveSni,
                 wsPath = wsPath,
                 wsHost = effectiveWsHost,
+                tlsFingerprint = fingerprint,
+                alpn = alpn,
+                allowInsecure = allowInsecure,
+                multiplex = false,
                 dnsDomain = meta.nameserver.ifBlank { meta.host },
                 publicKey = meta.publicKey.lowercase(Locale.ROOT),
                 resolverMode = ResolverMode.AUTO,
@@ -342,8 +383,17 @@ object LinkImporter {
             sni = effectiveSni,
             wsPath = wsPath,
             wsHost = effectiveWsHost,
+            tlsFingerprint = fingerprint,
+            alpn = alpn,
+            allowInsecure = allowInsecure,
+            multiplex = false,
             remark = "Imported link"
         )
+    }
+
+    private fun parseBoolFlag(raw: String?): Boolean = when (raw?.trim()?.lowercase(Locale.ROOT)) {
+        "1", "true", "yes", "on" -> true
+        else -> false
     }
 
     /** Mirrors Xray's parseVLESSEncryption so bad keys fail before connect. */

@@ -326,8 +326,8 @@ object SlowDnsBenchmark {
                     xray = localXray
                     resources.xray.set(localXray)
                     child.onCancel { stopAsync("xray") { localXray.stop() } }
-                    val multiplex = profile.protocol == Protocol.VLESS ||
-                        profile.protocol == Protocol.VMESS
+                    val multiplex = (profile.protocol == Protocol.VLESS ||
+                        profile.protocol == Protocol.VMESS) && profile.resolvedMultiplex()
                     val socksPort = localXray.start(
                         profile,
                         endpointHost = "127.0.0.1",

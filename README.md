@@ -98,9 +98,11 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.85-release.apk`, 89855927 bytes,
-SHA-256 `f0a9458682f644b71c148013e62ffc8dc68971311e19d07a8b753dc13f6cab17`
-(versionCode 86 / versionName 1.0.85); prior artifacts including
+`bd-all-net-1.0.86-release.apk`, 89887575 bytes,
+SHA-256 `f39d2eb3aa5983d643bca94af65291b1f0947845ec71ad950c46c623aade2597`
+(versionCode 87 / versionName 1.0.86); prior artifacts including
+`bd-all-net-1.0.85-release.apk` (89,855,927 bytes,
+SHA-256 `f0a9458682f644b71c148013e62ffc8dc68971311e19d07a8b753dc13f6cab17`),
 `bd-all-net-1.0.84-release.apk` (89,839,743 bytes,
 SHA-256 `365f99a0edd0fb04eb2e844a55d2b07feacd23bb5a85a2ed2de09473e75e927b`),
 `bd-all-net-1.0.83-release.apk` (89,829,783 bytes,
@@ -124,6 +126,32 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.86 VLESS/VMess advanced TLS options release:
+- Server Add/Edit now exposes TLS Fingerprint (uTLS), ALPN, TLS SNI,
+  WebSocket Host, Allow Insecure and Multiplexing for VLESS and VMess.
+  Fingerprint choices include `none`, `chrome`, `firefox`, `safari`, `ios`,
+  `android`, `edge`, `360`, `qq`, `random` and `randomized`; ALPN choices are
+  `http/1.1`, `h2` and `h2,http/1.1`. Allow Insecure defaults OFF.
+  Multiplexing defaults OFF for newly created/imported profiles.
+- Runtime Xray configuration applies `tlsSettings.fingerprint` (omitted for
+  blank/`none`), ordered `tlsSettings.alpn`, `tlsSettings.allowInsecure` when
+  enabled, and emits `settings.multiplex.maxInnerConns=8` only when multiplex
+  is ON for VLESS/VMess.
+- Backward compatibility: profiles saved before v1.0.86 keep the legacy
+  behavior (multiplex ON unless auto-disabled for that server, and
+  `alpn=["http/1.1"]` only for WebSocket TLS); the explicit field is omitted
+  from their JSON until edited. SNI/WS Host and all other protocols, SlowDNS,
+  DNS, TUN/Tun2Socks, auto-reconnect and speed settings are unchanged.
+- `vless://`, `vmess://` and `.vdns`/JSON imports persist `fp`/`tlsFingerprint`,
+  `alpn`, `allowInsecure` and `multiplex`; unsupported fingerprints/ALPN are
+  rejected clearly, and profile/export identity keys include the new
+  connection fields.
+- Verification: compileReleaseKotlin PASS, lintRelease 0 errors / 24 existing
+  warnings, `VlessVmessTlsHarness` 51/0 PASS, existing host harnesses 148/0 +
+  ReconnectPolicyHarness 51/0 + Phase6Harness rc=0, signed APK v2 signature
+  certificate unchanged. Real-device/ADB and live VPS runtime testing remain
+  NOT TESTED (no device/VPS access); no speed improvement is claimed.
 
 v1.0.85 background auto-reconnect release:
 - Unexpected-disconnect self-recovery for VLESS and SlowDNS without relying

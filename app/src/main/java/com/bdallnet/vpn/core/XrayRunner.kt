@@ -121,8 +121,22 @@ class XrayRunner(private val context: Context) {
             val serverName = profile.sni.trim().ifBlank { targetHost }
             streamSettings.put("tlsSettings", JSONObject().apply {
                 put("serverName", serverName)
-                if (profile.wsPath.isNotBlank()) {
-                    put("alpn", JSONArray().put("http/1.1"))
+                val fingerprint = profile.tlsFingerprint.trim().lowercase()
+                if (fingerprint.isNotBlank() && fingerprint != "none") {
+                    put("fingerprint", fingerprint)
+                }
+                val alpnValues = if (profile.alpn.isBlank()) {
+                    // Legacy profiles without an explicit ALPN field keep the
+                    // original behavior: http/1.1 only for WebSocket.
+                    if (profile.wsPath.isNotBlank()) listOf("http/1.1") else emptyList()
+                } else {
+                    profile.alpn.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                }
+                if (alpnValues.isNotEmpty()) {
+                    put("alpn", JSONArray().apply { alpnValues.forEach { put(it) } })
+                }
+                if (profile.allowInsecure) {
+                    put("allowInsecure", true)
                 }
             })
         } else {

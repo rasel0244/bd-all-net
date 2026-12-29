@@ -997,12 +997,13 @@ fun ProfileEditorDialog(
     onDismiss: () -> Unit,
     onSave: (Profile) -> Unit
 ) {
-    var draft by remember { mutableStateOf(initial ?: Profile()) }
+    val initialProfile = remember { initial ?: Profile(multiplex = false) }
+    var draft by remember { mutableStateOf(initialProfile) }
     var error by remember { mutableStateOf<String?>(null) }
     // Raw editable text for derived numeric fields so the exact user-entered
     // value is displayed and committed without snap-back or rounding.
-    var portText by remember { mutableStateOf((initial ?: Profile()).port.toString()) }
-    var alterIdText by remember { mutableStateOf((initial ?: Profile()).alterId.toString()) }
+    var portText by remember { mutableStateOf(initialProfile.port.toString()) }
+    var alterIdText by remember { mutableStateOf(initialProfile.alterId.toString()) }
     var expiryDaysText by remember { mutableStateOf(initialExpiryDays(initial)) }
     var expiryEdited by remember { mutableStateOf(false) }
     val isNew = initial == null
@@ -1122,6 +1123,7 @@ fun ProfileEditorDialog(
                             VmessSecurityField(draft, ::update)
                         }
                         TransportFields(draft) { block -> update(block) }
+                        AdvancedTlsFields(draft, ::update)
                     }
                     Protocol.TROJAN -> {
                         Field("Password", draft.password) { update { copy(password = it) } }
@@ -1192,6 +1194,8 @@ fun ProfileEditorDialog(
                                 sni = draft.sni.trim(),
                                 wsPath = draft.wsPath.trim(),
                                 wsHost = draft.wsHost.trim(),
+                                tlsFingerprint = Profile.normalizeTlsFingerprint(draft.tlsFingerprint),
+                                alpn = Profile.normalizeAlpn(draft.alpn),
                                 resolver = draft.resolver.trim(),
                                 dnsDomain = draft.dnsDomain.trim(),
                                 publicKey = normalizePublicKey(draft.publicKey)
@@ -1253,9 +1257,123 @@ private fun TransportFields(draft: Profile, update: (Profile.() -> Profile) -> U
         }
     }
     Spacer(Modifier.height(10.dp))
-    Field("SNI / server name (optional)", draft.sni) { update { copy(sni = it.trim()) } }
+    Field("TLS SNI / server name (optional)", draft.sni) { update { copy(sni = it.trim()) } }
     Field("WebSocket path (optional)", draft.wsPath) { update { copy(wsPath = it.trim()) } }
     Field("WebSocket Host (optional)", draft.wsHost) { update { copy(wsHost = it.trim()) } }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AdvancedTlsFields(
+    draft: Profile,
+    update: (Profile.() -> Profile) -> Unit
+) {
+    var fingerprintMenu by remember { mutableStateOf(false) }
+    val fingerprint = Profile.normalizeTlsFingerprint(draft.tlsFingerprint).ifBlank { "none" }
+    ExposedDropdownMenuBox(
+        expanded = fingerprintMenu,
+        onExpandedChange = { fingerprintMenu = it }
+    ) {
+        OutlinedTextField(
+            value = fingerprint,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text("TLS Fingerprint (uTLS)") },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = fingerprintMenu) },
+            modifier = Modifier
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                .fillMaxWidth(),
+            colors = editorFieldColors()
+        )
+        ExposedDropdownMenu(
+            expanded = fingerprintMenu,
+            onDismissRequest = { fingerprintMenu = false }
+        ) {
+            Profile.TLS_FINGERPRINT_CHOICES.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option) },
+                    onClick = {
+                        update { copy(tlsFingerprint = option) }
+                        fingerprintMenu = false
+                    }
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+
+    var alpnMenu by remember { mutableStateOf(false) }
+    val alpnLabel = if (draft.alpn.isBlank()) "Default (legacy)" else draft.alpn
+    ExposedDropdownMenuBox(expanded = alpnMenu, onExpandedChange = { alpnMenu = it }) {
+        OutlinedTextField(
+            value = alpnLabel,
+            onValueChange = {},
+            readOnly = true,
+            label = { Text("ALPN") },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = alpnMenu) },
+            modifier = Modifier
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                .fillMaxWidth(),
+            colors = editorFieldColors()
+        )
+        ExposedDropdownMenu(expanded = alpnMenu, onDismissRequest = { alpnMenu = false }) {
+            Profile.ALPN_CHOICES.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option) },
+                    onClick = {
+                        update { copy(alpn = option) }
+                        alpnMenu = false
+                    }
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Allow Insecure", fontSize = 14.sp, color = BdColors.Ink)
+            Text(
+                "Skip TLS certificate verification. OFF by default; enable only for self-signed servers.",
+                fontSize = 12.sp,
+                color = BdColors.InkSoft
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(
+            checked = draft.allowInsecure,
+            onCheckedChange = { checked -> update { copy(allowInsecure = checked) } }
+        )
+    }
+
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("Multiplexing", fontSize = 14.sp, color = BdColors.Ink)
+            Text(
+                "OFF by default for new profiles. ON pools multiple logical streams over one connection.",
+                fontSize = 12.sp,
+                color = BdColors.InkSoft
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(
+            // Legacy profiles saved before this control had multiplex ON by
+            // default; keep that behavior unless the switch is edited.
+            checked = draft.multiplex ?: true,
+            onCheckedChange = { checked -> update { copy(multiplex = checked) } }
+        )
+    }
+    Spacer(Modifier.height(4.dp))
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1796,10 +1914,20 @@ private fun validate(profile: Profile): String? {
     return when (profile.protocol) {
         Protocol.VLESS -> when {
             profile.uuid.isBlank() -> "UUID is required for VLESS"
+            !Profile.tlsFingerprintSupported(profile.tlsFingerprint) ->
+                "Unsupported TLS fingerprint '${profile.tlsFingerprint}'"
+            !Profile.alpnSupported(profile.alpn) ->
+                "ALPN must be http/1.1, h2 or h2,http/1.1"
             else -> vlessEncryptionReason(profile.vlessEncryption)
         }
-        Protocol.VMESS ->
-            if (profile.uuid.isBlank()) "UUID is required for VMess" else null
+        Protocol.VMESS -> when {
+            profile.uuid.isBlank() -> "UUID is required for VMess"
+            !Profile.tlsFingerprintSupported(profile.tlsFingerprint) ->
+                "Unsupported TLS fingerprint '${profile.tlsFingerprint}'"
+            !Profile.alpnSupported(profile.alpn) ->
+                "ALPN must be http/1.1, h2 or h2,http/1.1"
+            else -> null
+        }
         Protocol.TROJAN ->
             if (profile.password.isBlank()) "Password is required for Trojan" else null
         Protocol.SSH ->
