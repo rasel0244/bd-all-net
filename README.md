@@ -98,9 +98,13 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.86-release.apk`, 89887575 bytes,
-SHA-256 `f39d2eb3aa5983d643bca94af65291b1f0947845ec71ad950c46c623aade2597`
-(versionCode 87 / versionName 1.0.86); prior artifacts including
+`bd-all-net-1.0.88-release.apk`, 89904031 bytes,
+SHA-256 `277aa21cafcf736bda2b462dccab6895c89e7f06136ebcc8a5a7f57945abc3df`
+(versionCode 89 / versionName 1.0.88); prior artifacts including
+`bd-all-net-1.0.87-release.apk` (89,900,403 bytes,
+SHA-256 `4268130a4c0e22318797ce2f54c17f4d05ec1efdd13504aa56b1b0f30defe5de`),
+`bd-all-net-1.0.86-release.apk` (89,887,575 bytes,
+SHA-256 `f39d2eb3aa5983d643bca94af65291b1f0947845ec71ad950c46c623aade2597`),
 `bd-all-net-1.0.85-release.apk` (89,855,927 bytes,
 SHA-256 `f0a9458682f644b71c148013e62ffc8dc68971311e19d07a8b753dc13f6cab17`),
 `bd-all-net-1.0.84-release.apk` (89,839,743 bytes,
@@ -126,6 +130,34 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.88 DNS identical-query coalescing + clipboard JSON VLESS import release:
+- Clipboard paste now accepts standalone JSON object/array payloads (for
+  example `.vdns` / V2Ray outbound JSON copied from a client) by routing
+  pasted `{`/`[` text through the existing `VdnsImporter`, alongside raw
+  `vless://`/`vmess://`/account-card links. Server hint text updated; all
+  existing link/account-card parsing is unchanged.
+- Concurrent identical DNS queries arriving at the TUN `DnsForwarder` (same
+  exact wire question after the transaction ID, including QNAME case and
+  EDNS options) now share one upstream resolver lookup while each client
+  still receives its own transaction ID and answer copy. Differently-cased
+  QNAMEs and different QTYPEs stay separate (0x20/EDNS safe); transient
+  truncated/uncached responses still re-query later; `close()` wakes waiters
+  and drops late answers. On a miss the already-built cache key is reused
+  instead of re-parsing the question.
+- Phase 7 source study of HTTP Custom v8.1.22 (native Xray-core
+  v1.260327.1 + integrated multi-session/calibrated SlowDNS) found no
+  additional compatible verified change beyond BD's existing Phase 1-6
+  tunables; Xray sockopt/TLS/WS/mux, SlowDNS HC KCP/window flags, and the
+  single-session HC client were preserved unchanged.
+- Verification: new `Phase7Harness` 12/0 PASS; host-JVM benchmark 32
+  identical concurrent queries 32->1 upstream lookups and ~1.65 s -> ~55 ms
+  (3 rounds); existing harnesses all PASS (Tun2Socks 24/0, TcpDeep 26/0,
+  DnsBehavior 14/0, DnsLock 6/0, DnsTimeout 4/0, Phase4 31/0, Protocol
+  43/0, VlessDns 75/0, ClipboardJsonImport 21/0, ReconnectPolicy 51/0,
+  Bench rc=0, Phase6 rc=0); compile/lint/test/assembleRelease PASS; signed
+  APK v2 certificate unchanged. Real-device/ADB and live server testing
+  NOT TESTED (no device/VPS access); no on-device speed claim.
 
 v1.0.87 VLESS `.vdns` nested TLS/WS import + DNS-path verification release:
 - `.vdns`/JSON import now accepts nested V2Ray/Xray outbounds JSON as well as

@@ -443,8 +443,9 @@ private fun PasteLinkDialog(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Paste a vless://, vmess:// or trojan:// link, or the full account card " +
-                        "(including SlowDNS / Nameserver / Public Key for SlowDNS profiles).",
+                    "Paste a vless://, vmess:// or trojan:// link, the full account card " +
+                        "(including SlowDNS / Nameserver / Public Key for SlowDNS profiles), " +
+                        "or a V2Ray/Xray JSON config.",
                     fontSize = 12.5.sp,
                     color = BdColors.InkSoft
                 )
@@ -477,7 +478,7 @@ private fun PasteLinkDialog(
                         color = BdColors.Teal,
                         modifier = Modifier.clickable {
                             if (text.isBlank()) {
-                                error = "Paste a link or account card first"
+                                error = "Paste a link, account card or JSON config first"
                             } else {
                                 onImport(text)
                             }

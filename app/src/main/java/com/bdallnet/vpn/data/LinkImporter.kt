@@ -55,7 +55,12 @@ object LinkImporter {
             throw VdnsException("Pasted text is too large (limit ${MAX_INPUT_CHARS / 1024} KB).")
         }
         val cleaned = text.replace("\uFEFF", "").trim()
-        if (cleaned.isEmpty()) throw VdnsException("Paste a vless://, vmess:// or trojan:// link or an account card.")
+        if (cleaned.isEmpty()) {
+            throw VdnsException("Paste a vless://, vmess:// or trojan:// link, account card or JSON config.")
+        }
+        if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
+            return parseJsonConfig(cleaned)
+        }
 
         val meta = extractSlowDnsMeta(cleaned)
         val links = LINK_REGEX.findAll(cleaned)
@@ -89,6 +94,23 @@ object LinkImporter {
             )
         }
         return LinkImportResult(profiles = profiles, skipped = skipped)
+    }
+
+    /**
+     * Pasted V2Ray/Xray JSON configs use the same nested parser as `.vdns`
+     * imports (outbounds[].settings.vnext/streamSettings/tlsSettings), so
+     * fingerprint, ALPN, SNI and WebSocket fields are not lost on paste.
+     */
+    private fun parseJsonConfig(text: String): LinkImportResult {
+        val profiles = try {
+            VdnsImporter.parse(text.toByteArray(Charsets.UTF_8), "clipboard.json")
+        } catch (e: VdnsException) {
+            val message = e.message.orEmpty()
+                .replace("The .vdns file", "The pasted JSON")
+                .replace(".vdns file", "pasted JSON")
+            throw VdnsException(message.ifBlank { "The pasted JSON config is not valid." })
+        }
+        return LinkImportResult(profiles = profiles, skipped = emptyList())
     }
 
     private fun uniqueName(base: String, used: MutableMap<String, Int>): String {

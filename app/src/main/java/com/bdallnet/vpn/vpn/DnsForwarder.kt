@@ -55,6 +55,9 @@ internal class DnsForwarder(
 
     private class SentQuery(val upstreamId: Int, val future: CompletableFuture<ByteArray>)
 
+    /** One upstream lookup shared by identical concurrent client queries. */
+    private class InFlight(val future: CompletableFuture<ByteArray> = CompletableFuture())
+
     private inner class ResolverConn(val server: String, connectBudgetMs: Int) {
         val duplex: Duplex = openDuplexBounded(server, connectBudgetMs)
         private val outLock = Any()
@@ -159,6 +162,7 @@ internal class DnsForwarder(
     }
 
     private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val inFlight = ConcurrentHashMap<String, InFlight>()
     private val connections = ConcurrentHashMap<String, ResolverConn>()
     /**
      * One lock per resolver instead of a single global lock. Building a
@@ -292,6 +296,66 @@ internal class DnsForwarder(
                 cache.remove(key, hit)
             }
         }
+        val flightKey = if (key != null) flightKeyFor(query) else null
+        if (flightKey != null) {
+            val mine = InFlight()
+            val leader = inFlight.putIfAbsent(flightKey, mine)
+            if (leader != null) {
+                // Identical query already in flight: wait for that single
+                // upstream exchange instead of sending another copy through
+                // the tunnel, then hand this client its own transaction ID.
+                val waitTask = Runnable {
+                    val answer = try {
+                        leader.future.get(
+                            timeoutMs.coerceAtLeast(1500L) + 1500L,
+                            TimeUnit.MILLISECONDS
+                        )
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (closed.get()) return@Runnable
+                    if (answer != null) {
+                        val copy = answer.copyOf()
+                        copy[0] = query[0]
+                        copy[1] = query[1]
+                        respond(copy)
+                    } else {
+                        val own = resolve(server, query, prebuiltKey = key)
+                        if (own != null && !closed.get()) respond(own)
+                    }
+                }
+                try {
+                    pool.execute(waitTask)
+                } catch (_: RejectedExecutionException) {
+                    respond(servfail(query, parseQuestion(query)?.questionEnd ?: query.size))
+                }
+                return
+            }
+            val leaderTask = Runnable {
+                val answer = try {
+                    resolve(server, query, prebuiltKey = key)
+                } catch (t: Throwable) {
+                    inFlight.remove(flightKey, mine)
+                    mine.future.completeExceptionally(t)
+                    return@Runnable
+                }
+                inFlight.remove(flightKey, mine)
+                if (answer == null) {
+                    mine.future.completeExceptionally(IOException("DNS query returned no answer"))
+                } else {
+                    mine.future.complete(answer)
+                    if (!closed.get()) respond(answer)
+                }
+            }
+            try {
+                pool.execute(leaderTask)
+            } catch (_: RejectedExecutionException) {
+                inFlight.remove(flightKey, mine)
+                mine.future.completeExceptionally(IOException("DNS worker pool rejected the query"))
+                respond(servfail(query, parseQuestion(query)?.questionEnd ?: query.size))
+            }
+            return
+        }
         val task = Runnable {
             val answer = resolve(server, query)
             if (answer != null && !closed.get()) respond(answer)
@@ -301,6 +365,17 @@ internal class DnsForwarder(
         } catch (_: RejectedExecutionException) {
             respond(servfail(query, parseQuestion(query)?.questionEnd ?: query.size))
         }
+    }
+
+    /**
+     * Exact wire bytes after the transaction ID. Identical concurrent queries
+     * (including QNAME case and EDNS options) share one upstream lookup;
+     * different casing or options stay separate so clients that validate the
+     * echoed question or EDNS response are unaffected.
+     */
+    private fun flightKeyFor(query: ByteArray): String? {
+        if (query.size < 12) return null
+        return String(query, 2, query.size - 2, Charsets.ISO_8859_1)
     }
 
     /**
@@ -361,7 +436,8 @@ internal class DnsForwarder(
     private fun resolve(
         server: String,
         query: ByteArray,
-        timeoutOverrideMs: Long? = null
+        timeoutOverrideMs: Long? = null,
+        prebuiltKey: String? = null
     ): ByteArray? {
         val total = (timeoutOverrideMs ?: timeoutMs).coerceAtLeast(1500L)
         val deadline = System.currentTimeMillis() + total
@@ -456,7 +532,7 @@ internal class DnsForwarder(
                     }
                     failedUntil.remove(candidate)
                     lastWorking = candidate
-                    storeCache(query, response)
+                    storeCache(query, response, prebuiltKey)
                     return response
                 }
             } catch (t: TimeoutException) {
@@ -721,7 +797,7 @@ internal class DnsForwarder(
         failedUntil[server] = System.currentTimeMillis() + RESOLVER_FAILURE_COOLDOWN_MS
     }
 
-    private fun storeCache(query: ByteArray, response: ByteArray) {
+    private fun storeCache(query: ByteArray, response: ByteArray, prebuiltKey: String? = null) {
         if ((u16(response, 2) and 0x0200) != 0) return // truncated
         val rcode = u16(response, 2) and 0x0F
         // Never cache transient server failures; NXDOMAIN/NODATA use short
@@ -731,7 +807,7 @@ internal class DnsForwarder(
         val ttlSeconds = responseMinTtl(response, question.questionEnd)
         if (ttlSeconds <= 0) return
         val ttl = ttlSeconds.coerceIn(0L, 300L)
-        val key = cacheKey(question)
+        val key = prebuiltKey ?: cacheKey(question)
         if (cache.size > 1024) {
             val now = System.currentTimeMillis()
             // ConcurrentHashMap iterators support remove(): prune expired
@@ -908,6 +984,10 @@ internal class DnsForwarder(
         val snapshot = connections.values.toList()
         connections.clear()
         snapshot.forEach { runCatching { it.close() } }
+        val flights = inFlight.values.toList()
+        inFlight.clear()
+        val closedError = IOException("DNS forwarder is closed")
+        flights.forEach { it.future.completeExceptionally(closedError) }
         cache.clear()
         failedUntil.clear()
         lastWorking = null
