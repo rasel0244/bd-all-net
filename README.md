@@ -98,9 +98,11 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.83-release.apk`, 89,829,783 bytes,
-SHA-256 `973d24646e5ffac112b8897be1be2d4c45fdb596a6896a2d6eca43ba7e06c548`
-(versionCode 84 / versionName 1.0.83); prior artifacts including
+`bd-all-net-1.0.84-release.apk`, 89,839,743 bytes,
+SHA-256 `365f99a0edd0fb04eb2e844a55d2b07feacd23bb5a85a2ed2de09473e75e927b`
+(versionCode 85 / versionName 1.0.84); prior artifacts including
+`bd-all-net-1.0.83-release.apk` (89,829,783 bytes,
+SHA-256 `973d24646e5ffac112b8897be1be2d4c45fdb596a6896a2d6eca43ba7e06c548`),
 `bd-all-net-1.0.82-release.apk` (89,827,315 bytes,
 SHA-256 `63d30fdd5c3ccba0b06599bacb1f9ee2a7377d212efd89620b62366cc396827d`),
 `bd-all-net-1.0.81-release.apk` (89,826,271 bytes,
@@ -120,6 +122,34 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.84 update-checker fix release:
+- Root cause of the reported "GitHub API rate limit exceeded (HTTP 403)"
+  and stale v1.0.82 display: the updater called the unauthenticated GitHub
+  REST `releases/latest` API on every app start/resume and on every manual
+  Check for Updates tap, exhausting the 60 req/hour/IP limit; once limited
+  all checks failed.
+- Fix: `UpdateManager` now uses the repository's published `latest.json`
+  manifest (`UPDATE_MANIFEST_URL`,
+  `https://github.com/rasel0244/bd-all-net/releases/latest/download/latest.json`)
+  as the primary metadata source (no API call/rate limit), with the GitHub
+  `releases/latest` API + attached manifest only as a fallback.
+- Handles HTTP 403 (rate-limit and general), 404, 429, 5xx, timeouts and
+  network errors with clear messages; never reports "up to date" when the
+  check fails. Compares versionCode (authoritative) and numeric versionName
+  (`UpdateVersion`); shows installed and latest available versions separately
+  in Settings; brief metadata cache (10 min background, 30 s manual) avoids
+  excessive requests; APK download URL and SHA-256 still come from verified
+  release metadata and the existing download/signature/install flow is
+  unchanged.
+- Verified: compileReleaseKotlin, lintRelease (0 errors/24 warnings),
+  `UpdateVersionHarness` 12/0, live primary/fallback metadata checks 11/0,
+  existing host-JVM regression harnesses 148/0 + Phase6Harness, live primary
+  latest.json resolves v1.0.83 (versionCode 84) from v1.0.82/v1.0.83;
+  APK v2 signature certificate unchanged `acfc3a7c…62d7d`; package
+  `com.bdallnet.vpn`, versionCode 85 / versionName 1.0.84, universal
+  arm64-v8a + armeabi-v7a. Real-device runtime/install testing remains
+  NOT VERIFIED (no ADB/VPS access).
 
 v1.0.83 final optimized release:
 - Integrates all verified Phase 1–6 optimizations: Phase 4 TUN/DNS work,

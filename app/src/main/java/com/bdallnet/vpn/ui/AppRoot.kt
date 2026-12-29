@@ -126,18 +126,25 @@ fun AppRoot(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // Announce a newly published GitHub Release APK once per version code.
-    // The manifest is served from releases/latest, so drafts/failed/unpublished
-    // releases are never announced. Runs while the Activity is STARTED (app
-    // startup, after onboarding, and on return from background) on a lifecycle
-    // coroutine; network work is on Dispatchers.IO and state is set on main.
+    // Published latest.json is the primary metadata source (API fallback and
+    // short caching live in UpdateManager), so drafts/failed/unpublished
+    // releases are never announced and API rate limits do not block checks.
+    // Runs while the Activity is STARTED (app startup, after onboarding, and
+    // on return from background) on a lifecycle coroutine; network work is on
+    // Dispatchers.IO and state is set on main.
     val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(lifecycleOwner, context) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             if (updateAnnouncementJson.isBlank()) {
-                val result = UpdateManager.fetchLatestPublishedUpdate()
+                val result = UpdateManager.fetchLatestPublishedUpdate(context)
                 val info = result.getOrNull()
                 if (info != null &&
-                    UpdateManager.isNewerVersion(BuildConfig.VERSION_CODE, info.versionCode) &&
+                    UpdateManager.isNewerVersion(
+                        BuildConfig.VERSION_CODE,
+                        info.versionCode,
+                        BuildConfig.VERSION_NAME,
+                        info.versionName
+                    ) &&
                     !UpdateManager.isUpdateVersionHandled(context, info.versionCode)
                 ) {
                     updateAnnouncementJson = UpdateManager.encodeUpdateInfo(info)

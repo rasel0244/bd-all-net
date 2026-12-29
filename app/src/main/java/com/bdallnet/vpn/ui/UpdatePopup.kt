@@ -79,7 +79,7 @@ fun UpdateAvailablePopup(
         opening = true
         error = null
         scope.launch {
-            val url = UpdateManager.resolveLatestPublishedApkUrl(info.apkUrl)
+            val url = UpdateManager.resolveLatestPublishedApkUrl(context, info.apkUrl)
             val opened = UpdateManager.openApkDownloadUrl(context, url)
             opening = false
             if (opened) {

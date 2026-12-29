@@ -19,17 +19,23 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Real update pipeline: GitHub latest-release API -> actual APK asset lookup
- * -> version check -> APK download (with explicit HTTPS redirect handling) ->
- * size + SHA-256 + package/version/signing verification -> Android installer.
- * Nothing is simulated and no unsigned/unverified file is opened.
+ * Real update pipeline: published latest.json manifest (primary, CDN/static
+ * asset, no GitHub API rate limit) -> GitHub latest-release API only as a
+ * fallback -> version check -> APK download (with explicit HTTPS redirect
+ * handling) -> size + SHA-256 + package/version/signing verification ->
+ * Android installer. Nothing is simulated and no unsigned/unverified file is
+ * opened.
  */
 object UpdateManager {
 
@@ -53,6 +59,14 @@ object UpdateManager {
 
     private const val LATEST_RELEASE_API =
         "https://api.github.com/repos/rasel0244/bd-all-net/releases/latest"
+    private const val RELEASE_DOWNLOAD_PREFIX =
+        "https://github.com/rasel0244/bd-all-net/releases/download/"
+    private const val CACHE_PREFS = "bdallnet_update_cache"
+    private const val KEY_CACHE_INFO = "latest_info_json"
+    private const val KEY_CACHE_AT = "fetched_at_ms"
+    private const val KEY_CACHE_INSTALLED_CODE = "installed_version_code"
+    private const val BACKGROUND_CACHE_TTL_MS = 10 * 60 * 1000L
+    private const val MANUAL_CACHE_TTL_MS = 30 * 1000L
     private const val MAX_RELEASE_JSON_BYTES = 512 * 1024
     private const val MAX_MANIFEST_BYTES = 64 * 1024
     private const val MAX_APK_BYTES = 200L * 1024 * 1024
@@ -66,17 +80,37 @@ object UpdateManager {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
     }
 
-    /** True when [latestVersionCode] is strictly newer than the installed code. */
-    fun isNewerVersion(installedVersionCode: Int, latestVersionCode: Int): Boolean =
-        latestVersionCode > installedVersionCode
+    /**
+     * True when the latest release is strictly newer than the installed build.
+     * versionCode is authoritative; versionName is compared numerically as a
+     * tie-breaker when codes match.
+     */
+    fun isNewerVersion(
+        installedVersionCode: Int,
+        latestVersionCode: Int,
+        installedVersionName: String = "",
+        latestVersionName: String = ""
+    ): Boolean = UpdateVersion.isNewer(
+        installedVersionCode = installedVersionCode,
+        installedVersionName = installedVersionName,
+        latestVersionCode = latestVersionCode,
+        latestVersionName = latestVersionName
+    )
 
     /**
-     * Resolve the latest published GitHub Release through the GitHub REST API.
-     * The APK download URL and checksum come from the release's actual asset
-     * list (browser_download_url / digest), never from a constructed URL.
+     * Check the latest published update metadata. The repository's attached
+     * latest.json manifest is tried first (no GitHub API call, so it is not
+     * subject to the unauthenticated 60 req/hour API limit); the GitHub
+     * latest-release API is used only if the manifest is unavailable/invalid.
+     * Successful metadata is cached briefly to avoid repeated requests.
      */
-    suspend fun fetchLatestPublishedUpdate(): Result<UpdateInfo> = withContext(Dispatchers.IO) {
-        val result = runCatching { fetchLatestRelease() }
+    suspend fun fetchLatestPublishedUpdate(
+        context: Context? = null,
+        maxCacheAgeMs: Long = BACKGROUND_CACHE_TTL_MS
+    ): Result<UpdateInfo> = withContext(Dispatchers.IO) {
+        val result = runCatching {
+            fetchLatestPublishedUpdateBlocking(context?.applicationContext, maxCacheAgeMs)
+        }
         if (result.isFailure) {
             val message = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
                 ?: result.exceptionOrNull()?.javaClass?.simpleName
@@ -84,6 +118,78 @@ object UpdateManager {
             LogStore.warn("Published update check failed: $message")
         }
         result
+    }
+
+    /**
+     * Blocking update metadata fetch with a small cache. Tries the published
+     * latest.json first, then the GitHub API fallback. Never returns a stale
+     * cache entry as "up to date" unless it is within the requested TTL.
+     */
+    private fun fetchLatestPublishedUpdateBlocking(
+        context: Context?,
+        maxCacheAgeMs: Long
+    ): UpdateInfo {
+        if (context != null && maxCacheAgeMs > 0) {
+            readCachedInfo(context, maxCacheAgeMs)?.let { return it }
+        }
+        val primary = runCatching { fetchLatestFromManifest() }
+        val primaryError = primary.exceptionOrNull()
+        if (primary.isSuccess) {
+            val info = primary.getOrThrow()
+            if (context != null) writeCachedInfo(context, info)
+            return info
+        }
+        val fallback = runCatching { fetchLatestFromApi() }
+        val fallbackError = fallback.exceptionOrNull()
+        if (fallback.isSuccess) {
+            val info = fallback.getOrThrow()
+            if (context != null) writeCachedInfo(context, info)
+            return info
+        }
+        val primaryMessage = friendlyErrorMessage(primaryError)
+        val fallbackMessage = friendlyErrorMessage(fallbackError)
+        val combined = if (primaryMessage == fallbackMessage) {
+            primaryMessage
+        } else {
+            "$primaryMessage Fallback: $fallbackMessage"
+        }
+        throw IOException(combined)
+    }
+
+    private fun friendlyErrorMessage(t: Throwable?): String {
+        if (t == null) return "Update check failed."
+        return when (t) {
+            is SocketTimeoutException -> "Update check timed out. Check your internet connection and try again."
+            is UnknownHostException, is ConnectException, is NoRouteToHostException ->
+                "Network unavailable. Check your internet connection and try again."
+            else -> {
+                val message = t.message?.trim().orEmpty()
+                when {
+                    message.contains("timed out", ignoreCase = true) ->
+                        "Update check timed out. Check your internet connection and try again."
+                    message.isNotBlank() -> message
+                    else -> t.javaClass.simpleName
+                }
+            }
+        }
+    }
+
+    private fun readCachedInfo(context: Context, maxAgeMs: Long): UpdateInfo? {
+        val prefs = context.getSharedPreferences(CACHE_PREFS, Context.MODE_PRIVATE)
+        if (prefs.getInt(KEY_CACHE_INSTALLED_CODE, 0) != BuildConfig.VERSION_CODE) return null
+        val fetchedAt = prefs.getLong(KEY_CACHE_AT, 0L)
+        val age = System.currentTimeMillis() - fetchedAt
+        if (fetchedAt <= 0L || age < 0L || age > maxAgeMs) return null
+        return decodeUpdateInfo(prefs.getString(KEY_CACHE_INFO, "").orEmpty())
+    }
+
+    private fun writeCachedInfo(context: Context, info: UpdateInfo) {
+        context.getSharedPreferences(CACHE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CACHE_INFO, encodeUpdateInfo(info))
+            .putLong(KEY_CACHE_AT, System.currentTimeMillis())
+            .putInt(KEY_CACHE_INSTALLED_CODE, BuildConfig.VERSION_CODE)
+            .apply()
     }
 
     /** Serialize an announcement so it survives activity recreation/rotation. */
@@ -147,13 +253,19 @@ object UpdateManager {
     }
 
     /**
-     * Resolve the newest published release's actual APK asset URL through the
-     * GitHub API. If the API refresh fails, [fallbackUrl] (already resolved
-     * from the same release) is used. Network work runs on IO.
+     * Resolve the newest published release's APK URL from the same verified
+     * metadata pipeline (manifest primary, API fallback) with a brief cache.
+     * If refresh fails, [fallbackUrl] (already resolved from verified release
+     * metadata) is used. Network work runs on IO.
      */
-    suspend fun resolveLatestPublishedApkUrl(fallbackUrl: String): String =
+    suspend fun resolveLatestPublishedApkUrl(context: Context, fallbackUrl: String): String =
         withContext(Dispatchers.IO) {
-            val latestUrl = runCatching { fetchLatestRelease().apkUrl }.getOrNull()
+            val latestUrl = runCatching {
+                fetchLatestPublishedUpdateBlocking(
+                    context.applicationContext,
+                    BACKGROUND_CACHE_TTL_MS
+                ).apkUrl
+            }.getOrNull()
             latestUrl?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: fallbackUrl
         }
 
@@ -177,16 +289,28 @@ object UpdateManager {
     fun checkAndDownload(
         context: Context,
         onStatus: (String) -> Unit,
-        onReady: (File, UpdateInfo) -> Unit
+        onReady: (File, UpdateInfo) -> Unit,
+        onLatestAvailable: (UpdateInfo?) -> Unit = {}
     ) {
         val appContext = context.applicationContext
         Thread({
             fun status(message: String) = onMain { onStatus(message) }
             try {
                 status("Checking for updates…")
-                val info = fetchLatestRelease()
-                if (info.versionCode <= BuildConfig.VERSION_CODE) {
-                    status("No update available. You are on the latest version (${BuildConfig.VERSION_NAME}, build ${BuildConfig.VERSION_CODE}).")
+                val info = fetchLatestPublishedUpdateBlocking(appContext, MANUAL_CACHE_TTL_MS)
+                onMain { onLatestAvailable(info) }
+                if (!isNewerVersion(
+                        BuildConfig.VERSION_CODE,
+                        info.versionCode,
+                        BuildConfig.VERSION_NAME,
+                        info.versionName
+                    )
+                ) {
+                    status(
+                        "You are on the latest version. Installed: v${BuildConfig.VERSION_NAME} " +
+                            "(build ${BuildConfig.VERSION_CODE}); latest available: " +
+                            "v${info.versionName} (build ${info.versionCode})."
+                    )
                     return@Thread
                 }
                 val dir = File(appContext.cacheDir, "updates").apply { mkdirs() }
@@ -199,7 +323,11 @@ object UpdateManager {
                     status("Update v${info.versionName} (build ${info.versionCode}) is already downloaded; verifying…")
                     target
                 } else {
-                    status("Update available: v${info.versionName} (build ${info.versionCode}). Downloading… 0%")
+                    status(
+                        "Update available: v${info.versionName} (build ${info.versionCode}). " +
+                            "Installed: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}). " +
+                            "Downloading… 0%"
+                    )
                     val temp = File(dir, target.name + ".part")
                     runCatching { temp.delete() }
                     try {
@@ -226,8 +354,9 @@ object UpdateManager {
                 status("Update v${info.versionName} verified. Opening installer…")
                 onMain { onReady(apk, info) }
             } catch (t: Throwable) {
-                val message = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                val message = friendlyErrorMessage(t)
                 LogStore.warn("Update check failed: $message")
+                onMain { onLatestAvailable(null) }
                 status("Update failed: $message")
             }
         }, "bd-update").apply { isDaemon = true }.start()
@@ -275,12 +404,35 @@ object UpdateManager {
         }
     }
 
-    private fun fetchLatestRelease(): UpdateInfo {
-        val releaseHeaders = mapOf(
-            "Accept" to "application/vnd.github+json",
-            "X-GitHub-Api-Version" to "2022-11-28",
-            "Cache-Control" to "no-cache",
-            "User-Agent" to "BD-All-Net/${BuildConfig.VERSION_NAME}"
+    private fun jsonHeaders(accept: String): Map<String, String> = mapOf(
+        "Accept" to accept,
+        "Cache-Control" to "no-cache",
+        "User-Agent" to "BD-All-Net/${BuildConfig.VERSION_NAME}"
+    )
+
+    /** Primary source: repository's published latest.json (no GitHub API). */
+    private fun fetchLatestFromManifest(): UpdateInfo {
+        val body = fetchHttpsText(
+            urlText = BuildConfig.UPDATE_MANIFEST_URL,
+            headers = jsonHeaders("application/json"),
+            connectTimeoutMs = 10_000,
+            readTimeoutMs = 10_000,
+            maxBytes = MAX_MANIFEST_BYTES,
+            what = "Update manifest",
+            notFoundMessage = "Update metadata is unavailable (HTTP 404). Please try again later."
+        )
+        return parseUpdateManifest(
+            body = body,
+            expectedTagVersion = null,
+            releaseBody = "",
+            releasePublishedAt = ""
+        )
+    }
+
+    /** Fallback source: GitHub latest published Release API + attached manifest. */
+    private fun fetchLatestFromApi(): UpdateInfo {
+        val releaseHeaders = jsonHeaders("application/vnd.github+json") + mapOf(
+            "X-GitHub-Api-Version" to "2022-11-28"
         )
         val releaseBody = fetchHttpsText(
             urlText = LATEST_RELEASE_API,
@@ -317,32 +469,55 @@ object UpdateManager {
             ?: throw IOException("Latest release $tagName is missing its latest.json manifest")
         val manifestBody = fetchHttpsText(
             urlText = manifestAsset.downloadUrl,
-            headers = mapOf(
-                "Accept" to "application/json",
-                "Cache-Control" to "no-cache",
-                "User-Agent" to "BD-All-Net/${BuildConfig.VERSION_NAME}"
-            ),
+            headers = jsonHeaders("application/json"),
             connectTimeoutMs = 10_000,
             readTimeoutMs = 10_000,
             maxBytes = MAX_MANIFEST_BYTES,
             what = "Update manifest",
             notFoundMessage = "Update manifest is unavailable on GitHub (HTTP 404)."
         )
+        val info = parseUpdateManifest(
+            body = manifestBody,
+            expectedTagVersion = tagVersion,
+            releaseBody = releaseJson.optString("body").trim(),
+            releasePublishedAt = releaseJson.optString("published_at").trim()
+        )
+        if (apkAsset.size > 0 && apkAsset.size != info.size) {
+            throw IOException(
+                "Release APK size (${apkAsset.size}) does not match latest.json (${info.size})"
+            )
+        }
+        val assetSha = apkAsset.sha256
+        if (assetSha != null && !assetSha.equals(info.sha256, ignoreCase = true)) {
+            throw IOException("Release APK SHA-256 does not match latest.json")
+        }
+        if (apkAsset.downloadUrl != info.apkUrl) {
+            throw IOException("Release APK download URL does not match latest.json")
+        }
+        return info
+    }
+
+    private fun parseUpdateManifest(
+        body: String,
+        expectedTagVersion: String?,
+        releaseBody: String,
+        releasePublishedAt: String
+    ): UpdateInfo {
         val manifest = try {
-            JSONObject(manifestBody)
+            JSONObject(body)
         } catch (_: Throwable) {
             throw IOException("Update manifest is not valid JSON")
         }
-        val manifestVersionName = manifest.optString("versionName").trim()
-        val versionName = manifestVersionName.ifBlank { tagVersion }
+        if (manifest.has("schema") && manifest.optInt("schema", 0) != 1) {
+            throw IOException("Unsupported update manifest schema")
+        }
+        val versionName = manifest.optString("versionName").trim()
         if (versionName.isBlank()) {
             throw IOException("Update manifest is missing versionName")
         }
-        if (manifestVersionName.isNotBlank() && tagVersion.isNotBlank() &&
-            manifestVersionName != tagVersion
-        ) {
+        if (!expectedTagVersion.isNullOrBlank() && versionName != expectedTagVersion) {
             throw IOException(
-                "Update manifest version $manifestVersionName does not match latest release $tagName"
+                "Update manifest version $versionName does not match latest release v$expectedTagVersion"
             )
         }
         val versionCode = manifest.optInt("versionCode", 0)
@@ -357,39 +532,31 @@ object UpdateManager {
         if (manifestSize !in 1..MAX_APK_BYTES) {
             throw IOException("Update manifest has an invalid APK size")
         }
-        if (apkAsset.size > 0 && apkAsset.size != manifestSize) {
-            throw IOException(
-                "Release APK size (${apkAsset.size}) does not match latest.json ($manifestSize)"
-            )
+        val apkUrl = manifest.optString("apkUrl").trim()
+        if (!apkUrl.startsWith(RELEASE_DOWNLOAD_PREFIX, ignoreCase = true) ||
+            !apkUrl.endsWith(".apk", ignoreCase = true)
+        ) {
+            throw IOException("Update manifest has an invalid APK download URL")
         }
-        val assetSha = apkAsset.sha256
-        if (assetSha != null && !assetSha.equals(manifestSha, ignoreCase = true)) {
-            throw IOException("Release APK SHA-256 does not match latest.json")
-        }
-        val finalSha = assetSha ?: manifestSha
-        val finalSize = if (apkAsset.size > 0) apkAsset.size else manifestSize
-        if (finalSize !in 1..MAX_APK_BYTES) {
-            throw IOException("Release APK asset has an invalid size ($finalSize bytes)")
-        }
-        if (!URL(apkAsset.downloadUrl).protocol.equals("https", ignoreCase = true)) {
-            throw IOException("Latest release APK asset URL must use HTTPS")
+        val parsedUrl = runCatching { URL(apkUrl) }.getOrNull()
+            ?: throw IOException("Update manifest has an invalid APK download URL")
+        if (!parsedUrl.protocol.equals("https", ignoreCase = true) ||
+            !parsedUrl.host.equals("github.com", ignoreCase = true)
+        ) {
+            throw IOException("Update manifest APK download URL must use HTTPS on GitHub")
         }
         val minSdk = manifest.optInt("minSdk", 0)
         if (minSdk > Build.VERSION.SDK_INT) {
             throw IOException("This update requires Android API $minSdk or newer")
         }
-        val notes = manifest.optString("releaseNotes").trim().ifBlank {
-            releaseJson.optString("body").trim()
-        }
-        val publishedAt = manifest.optString("publishedAt").trim().ifBlank {
-            releaseJson.optString("published_at").trim()
-        }
+        val notes = manifest.optString("releaseNotes").trim().ifBlank { releaseBody }
+        val publishedAt = manifest.optString("publishedAt").trim().ifBlank { releasePublishedAt }
         return UpdateInfo(
             versionName = versionName,
             versionCode = versionCode,
-            apkUrl = apkAsset.downloadUrl,
-            sha256 = finalSha,
-            size = finalSize,
+            apkUrl = apkUrl,
+            sha256 = manifestSha,
+            size = manifestSize,
             releaseNotes = notes,
             publishedAt = publishedAt,
             minSdk = minSdk
@@ -589,6 +756,9 @@ object UpdateManager {
                 lower.contains("rate limit") ||
                     connection.getHeaderField("X-RateLimit-Remaining") == "0"
                 ) -> "GitHub API rate limit exceeded (HTTP 403). Please try again later."
+            code == 403 -> "Access denied by update server (HTTP 403). Please try again later."
+            code == 429 -> "Update server is busy (HTTP 429). Please try again later."
+            code >= 500 -> "$what failed on the server (HTTP $code). Please try again later."
             detail.isNotBlank() -> "$what failed (HTTP $code): $detail"
             else -> "$what failed (HTTP $code)."
         }

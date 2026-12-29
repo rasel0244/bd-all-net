@@ -58,6 +58,8 @@ fun SettingsDialog(onClose: () -> Unit) {
     var copied by remember { mutableStateOf(false) }
     var updateState by remember { mutableStateOf<String?>(null) }
     var checking by remember { mutableStateOf(false) }
+    var latestInfo by remember { mutableStateOf<UpdateManager.UpdateInfo?>(null) }
+    var updateCheckFailed by remember { mutableStateOf(false) }
     var unrestricted by remember { mutableStateOf(isIgnoringBattery(context)) }
 
     fun copyId() {
@@ -195,11 +197,15 @@ fun SettingsDialog(onClose: () -> Unit) {
                         .clickable(enabled = !checking) {
                             if (!checking) {
                                 checking = true
+                                updateCheckFailed = false
                                 updateState = "Checking for updates…"
                                 UpdateManager.checkAndDownload(
                                     context,
                                     onStatus = { result ->
                                         updateState = result
+                                        if (result.startsWith("Update failed")) {
+                                            updateCheckFailed = true
+                                        }
                                         val busy = result.startsWith("Checking") ||
                                             result.startsWith("Update available") ||
                                             result.startsWith("Downloading") ||
@@ -213,6 +219,10 @@ fun SettingsDialog(onClose: () -> Unit) {
                                     onReady = { file, info ->
                                         checking = false
                                         updateState = UpdateManager.installApk(context, file, info.versionName)
+                                    },
+                                    onLatestAvailable = { info ->
+                                        latestInfo = info
+                                        updateCheckFailed = info == null
                                     }
                                 )
                             }
@@ -246,8 +256,22 @@ fun SettingsDialog(onClose: () -> Unit) {
                 }
 
                 Spacer(Modifier.height(20.dp))
+                val checkedLatest = latestInfo
                 Text(
-                    "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) • Release",
+                    "Installed: Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) • Release",
+                    fontSize = 13.sp,
+                    color = BdColors.InkSoft
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    when {
+                        checkedLatest != null ->
+                            "Latest available: Version ${checkedLatest.versionName} (Build ${checkedLatest.versionCode})"
+                        updateCheckFailed ->
+                            "Latest available: unavailable (update check failed)"
+                        else ->
+                            "Latest available: tap Check for Updates"
+                    },
                     fontSize = 13.sp,
                     color = BdColors.InkSoft
                 )
