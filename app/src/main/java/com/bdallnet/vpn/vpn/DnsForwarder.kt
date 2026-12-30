@@ -33,11 +33,16 @@ import kotlin.random.Random
  * All traffic still flows through [opener] (the local Xray SOCKS5 inbound or
  * SSH direct-tcpip channel); there is no direct/leaking resolver path.
  */
-internal class DnsForwarder(
+internal class DnsForwarder @JvmOverloads constructor(
     private val opener: (String, Int, Int) -> Duplex,
     private val log: (String) -> Unit,
     private val timeoutMs: Long,
-    private val smartDns: SmartDnsResolver? = null
+    private val smartDns: SmartDnsResolver? = null,
+    private val dohEndpoints: List<DnsOverHttps.Endpoint> = DnsOverHttps.ENDPOINTS,
+    private val dohExchange: (Duplex, DnsOverHttps.Endpoint, ByteArray, Int) -> ByteArray =
+        { duplex, endpoint, query, budget ->
+            DnsOverHttps.exchange(duplex, endpoint, query, budget)
+        }
 ) {
     /** Result of a real DNS lookup through the same tunnel resolver path. */
     data class ProbeResult(val ok: Boolean, val detail: String, val latencyMs: Long = 0L)
@@ -184,6 +189,8 @@ internal class DnsForwarder(
     private val failedUntil = ConcurrentHashMap<String, Long>()
     @Volatile private var lastWorking: String? = null
     @Volatile private var lastNetworkFingerprint: String? = null
+    /** Once a tunneled DoH endpoint works, try it first for a while to avoid re-paying port-53 timeouts. */
+    @Volatile private var dohPreferredUntil = 0L
     private val benchmarkRunning = AtomicBoolean(false)
     @Volatile private var lastBenchmarkAt = 0L
     @Volatile private var lastBenchmarkFingerprint = ""
@@ -204,6 +211,18 @@ internal class DnsForwarder(
                 Thread(r, "dns-forward-${count.getAndIncrement()}").apply { isDaemon = true }
         }
     ).apply { allowCoreThreadTimeOut(true) }
+    private val exchangePool = ThreadPoolExecutor(
+        0,
+        64,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        object : ThreadFactory {
+            private val count = AtomicInteger(1)
+            override fun newThread(r: Runnable): Thread =
+                Thread(r, "dns-doh-${count.getAndIncrement()}").apply { isDaemon = true }
+        }
+    )
     private val connectPool = ThreadPoolExecutor(
         1,
         64,
@@ -228,14 +247,17 @@ internal class DnsForwarder(
      * cancel it. The connect runs on a dedicated pool and any connection that
      * arrives after the budget is closed immediately.
      */
-    private fun openDuplexBounded(server: String, connectBudgetMs: Int): Duplex {
+    private fun openDuplexBounded(server: String, connectBudgetMs: Int): Duplex =
+        openDuplexBounded(server, 53, connectBudgetMs)
+
+    private fun openDuplexBounded(server: String, port: Int, connectBudgetMs: Int): Duplex {
         if (closed.get()) throw IOException("DNS forwarder is closed")
         val budget = connectBudgetMs.coerceAtLeast(1)
         val future = CompletableFuture<Duplex>()
         try {
             connectPool.execute {
                 try {
-                    val duplex = opener(server, 53, budget)
+                    val duplex = opener(server, port, budget)
                     if (!future.complete(duplex)) runCatching { duplex.close() }
                 } catch (t: Throwable) {
                     future.completeExceptionally(t)
@@ -395,7 +417,7 @@ internal class DnsForwarder(
         val started = System.currentTimeMillis()
         val query = buildQuery(clean)
         val response = try {
-            resolve(server, query, timeoutMs)
+            resolve(server, query, timeoutMs, allowBenchmark = false)
         } catch (t: Throwable) {
             val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
             return ProbeResult(
@@ -433,126 +455,272 @@ internal class DnsForwarder(
         )
     }
 
+    private sealed class Attempt {
+        data class Tcp(val address: String) : Attempt()
+        data class Doh(val endpoint: DnsOverHttps.Endpoint) : Attempt()
+    }
+
     private fun resolve(
         server: String,
         query: ByteArray,
         timeoutOverrideMs: Long? = null,
-        prebuiltKey: String? = null
+        prebuiltKey: String? = null,
+        allowBenchmark: Boolean = true
     ): ByteArray? {
         val total = (timeoutOverrideMs ?: timeoutMs).coerceAtLeast(1500L)
         val deadline = System.currentTimeMillis() + total
         refreshSmartDnsNetwork()
         val smart = smartDns
-        maybeStartSmartBenchmark()
+        if (allowBenchmark) maybeStartSmartBenchmark()
         // Smart Auto DNS ranks genuine resolver measurements per underlying
         // network. Its selected resolver is preferred for ordinary tunnel DNS;
         // ranked runners-up and the usual public fallbacks keep automatic
         // failover working if the selected resolver becomes slow or unreachable.
+        // Underlying Wi-Fi/carrier DNS servers on private/LAN addresses are not
+        // reachable through the remote tunnel outbound, so skip them there.
         val smartRanked = smart
             ?.preferredSelection()
             ?.ranked
             ?.map { it.address }
+            ?.filter { isTunnelRoutableResolver(it) }
             ?.distinct()
             .orEmpty()
-        val candidates = ArrayList<String>(10)
-        val now = System.currentTimeMillis()
-        fun healthy(address: String): Boolean = (failedUntil[address] ?: 0L) <= now
-        for (address in smartRanked) {
-            if (healthy(address) && address !in candidates) candidates += address
+        val orderedTcp = ArrayList<String>(10)
+        fun addTcp(address: String) {
+            if (address.isNotEmpty() && address !in orderedTcp) orderedTcp += address
         }
+        smartRanked.forEach { addTcp(it) }
         // Then the resolver the client asked for, the last one that actually
         // answered, and the remaining public fallbacks.
-        if (healthy(server) && server !in candidates) candidates += server
-        lastWorking?.let { preferred ->
-            if (preferred !in candidates && healthy(preferred)) candidates += preferred
+        addTcp(server)
+        lastWorking?.let { addTcp(it) }
+        FALLBACK_RESOLVERS.forEach { addTcp(it) }
+        val now = System.currentTimeMillis()
+        fun healthy(address: String): Boolean = (failedUntil[address] ?: 0L) <= now
+        // Bound the number of port-53 attempts per lookup so a total port-53
+        // outage cannot spend the entire deadline and tunneled DoH still gets
+        // a usable slice; cooled-down resolvers fill any remaining slots.
+        val healthyTcp = orderedTcp.filter { healthy(it) }.take(MAX_TCP_ATTEMPTS)
+        val cooledTcp = orderedTcp
+            .filter { it !in healthyTcp }
+            .take(MAX_TCP_ATTEMPTS - healthyTcp.size)
+
+        val healthyDoh = dohEndpoints.filter { healthy(it.key) }
+        val cooledDoh = dohEndpoints.filter { !healthy(it.key) }
+        val preferDoh = now < dohPreferredUntil
+        val attempts = ArrayList<Attempt>(healthyTcp.size + cooledTcp.size + dohEndpoints.size)
+        if (preferDoh) healthyDoh.forEach { attempts += Attempt.Doh(it) }
+        healthyTcp.forEach { attempts += Attempt.Tcp(it) }
+        if (!preferDoh) healthyDoh.forEach { attempts += Attempt.Doh(it) }
+        // Cooled-down port-53 resolvers are preferred over cooled-down DoH
+        // endpoints so a recent DoH timeout is not re-paid before trying the
+        // standard DNS transport again.
+        cooledTcp.forEach { attempts += Attempt.Tcp(it) }
+        cooledDoh.forEach { attempts += Attempt.Doh(it) }
+        if (attempts.isEmpty()) {
+            // No resolver candidates at all (defensive; fallbacks normally exist).
+            return servfail(query, parseQuestion(query)?.questionEnd ?: query.size)
         }
-        for (alt in FALLBACK_RESOLVERS) {
-            if (alt !in candidates && healthy(alt)) candidates += alt
+
+        // Reserve a usable slice for every later attempt instead of letting a
+        // dead/slow primary consume the whole query deadline. The healthy
+        // port-53 phase gets the query budget minus a tunneled-DoH reserve, and
+        // each port-53 candidate gets an equal share of that phase, so one
+        // stalled resolver can only burn its own share. Once DoH is known to
+        // work (preferDoh), it gets first call and the bulk of the budget while
+        // still leaving a fallback slice for port-53 resolvers.
+        val tcpMinBudgetMs = minOf(if (timeoutMs > 8_000L) 1_200L else 900L, (total / 6).coerceAtLeast(150L))
+        val dohMinBudgetMs = minOf(if (timeoutMs > 8_000L) 2_400L else 1_800L, (total / 3).coerceAtLeast(300L))
+        fun minBudgetMs(attempt: Attempt): Long =
+            if (attempt is Attempt.Doh) dohMinBudgetMs else tcpMinBudgetMs
+        val dohReserveMs = if (healthyDoh.isEmpty()) {
+            0L
+        } else {
+            minOf(if (timeoutMs > 8_000L) 4_500L else 2_000L, total / 2)
         }
-        // Last-resort pass keeps every option reachable even while cooling down.
-        for (address in smartRanked) {
-            if (address !in candidates) candidates += address
-        }
-        if (server !in candidates) candidates += server
-        for (alt in FALLBACK_RESOLVERS) {
-            if (alt !in candidates) candidates += alt
-        }
+        val healthyTcpSet = healthyTcp.toHashSet()
+
         var lastError: Throwable? = null
-        for (index in candidates.indices) {
-            val candidate = candidates[index]
+        for (index in attempts.indices) {
+            val attempt = attempts[index]
             if (closed.get()) return null
-            val remaining = deadline - System.currentTimeMillis()
+            val nowMs = System.currentTimeMillis()
+            val remaining = deadline - nowMs
             if (remaining <= 0) break
-            val hasMore = index < candidates.size - 1
-            val budget = if (hasMore) {
-                ((remaining * 2) / 3).coerceAtLeast(1200L).coerceAtMost(remaining)
-            } else {
-                remaining
+            val budget = when {
+                attempt is Attempt.Doh && preferDoh -> {
+                    ((remaining * 2) / 3).coerceAtLeast(minBudgetMs(attempt)).coerceAtMost(remaining)
+                }
+                attempt is Attempt.Doh -> remaining
+                attempt is Attempt.Tcp && !preferDoh && attempt.address in healthyTcpSet -> {
+                    val leftTcp = attempts.subList(index, attempts.size)
+                        .count { it is Attempt.Tcp && it.address in healthyTcpSet }
+                    val tcpPhaseRemaining = (deadline - dohReserveMs) - nowMs
+                    if (tcpPhaseRemaining > 0) {
+                        (tcpPhaseRemaining / leftTcp.coerceAtLeast(1))
+                            .coerceAtLeast(minBudgetMs(attempt))
+                            .coerceAtMost(remaining)
+                    } else {
+                        remaining
+                    }
+                }
+                else -> {
+                    // Cooled-down port-53 candidates (after DoH) or port-53
+                    // fallbacks when DoH is preferred: share what is left.
+                    val left = if (attempt is Attempt.Tcp) {
+                        attempts.subList(index, attempts.size).count { it is Attempt.Tcp }
+                    } else {
+                        attempts.size - index
+                    }
+                    (remaining / left.coerceAtLeast(1))
+                        .coerceAtLeast(minBudgetMs(attempt))
+                        .coerceAtMost(remaining)
+                }
             }
-            val conn = try {
-                // Bound a new resolver connection/handshake by the same
-                // per-candidate budget as the query, so one dead resolver
-                // cannot hold a DNS worker far past this query's deadline.
-                connection(candidate, budget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
-            } catch (t: Throwable) {
-                lastError = t
-                // A resolver whose DNS-over-TCP connection cannot even be
-                // opened is deprioritised like a timeout instead of being
-                // retried first (and paying the full connect timeout) on
-                // every subsequent lookup during the cooldown window.
-                markFailure(candidate)
-                continue
-            }
-            val remainingAfterConnect = deadline - System.currentTimeMillis()
-            if (remainingAfterConnect <= 0) {
-                lastError = IOException("DNS resolver $candidate connect exhausted the query deadline")
-                markFailure(candidate)
-                break
-            }
-            val queryBudget = minOf(budget, remainingAfterConnect)
-            var sent: SentQuery? = null
-            try {
-                val s = conn.send(query)
-                sent = s
-                val response = s.future.get(queryBudget, TimeUnit.MILLISECONDS)
-                if (response.size >= 12) {
-                    // RCODE is the low 4 bits of flags byte 3. Reading a
-                    // 16-bit word at offset 3 and masking 0x0F actually read
-                    // QDCOUNT's low nibble instead, so SERVFAIL/REFUSED
-                    // failover below never triggered.
-                    val rcode = response[3].toInt() and 0x0F
-                    if ((rcode == 2 || rcode == 5) && hasMore) {
-                        // SERVFAIL/REFUSED from this resolver: try the next one
-                        // instead of caching or returning a dead answer, and
-                        // deprioritise it briefly so the next lookup does not
-                        // hit the same failure first.
-                        lastError = IOException("DNS resolver $candidate returned RCODE $rcode")
+            val attemptDeadline = System.currentTimeMillis() + budget
+            val hasMore = index < attempts.size - 1
+            when (attempt) {
+                is Attempt.Tcp -> {
+                    val candidate = attempt.address
+                    val conn = try {
+                        // Bound a new resolver connection/handshake by this
+                        // attempt's budget so one dead resolver cannot hold a
+                        // DNS worker past the query deadline.
+                        connection(candidate, budget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                    } catch (t: Throwable) {
+                        lastError = t
+                        // A resolver whose DNS-over-TCP connection cannot even be
+                        // opened is deprioritised like a timeout instead of being
+                        // retried first (and paying the full connect timeout) on
+                        // every subsequent lookup during the cooldown window.
                         markFailure(candidate)
                         continue
                     }
-                    failedUntil.remove(candidate)
-                    lastWorking = candidate
-                    storeCache(query, response, prebuiltKey)
-                    return response
+                    val remainingAfterConnect = attemptDeadline - System.currentTimeMillis()
+                    if (remainingAfterConnect <= 0) {
+                        lastError = IOException("DNS resolver $candidate connect exhausted the attempt budget")
+                        markFailure(candidate)
+                        continue
+                    }
+                    val queryBudget = minOf(budget, remainingAfterConnect)
+                    var sent: SentQuery? = null
+                    try {
+                        val s = conn.send(query)
+                        sent = s
+                        val response = s.future.get(queryBudget, TimeUnit.MILLISECONDS)
+                        if (response.size >= 12) {
+                            // RCODE is the low 4 bits of flags byte 3. Reading a
+                            // 16-bit word at offset 3 and masking 0x0F actually read
+                            // QDCOUNT's low nibble instead, so SERVFAIL/REFUSED
+                            // failover below never triggered.
+                            val rcode = response[3].toInt() and 0x0F
+                            if ((rcode == 2 || rcode == 5) && hasMore) {
+                                // SERVFAIL/REFUSED from this resolver: try the next one
+                                // instead of caching or returning a dead answer, and
+                                // deprioritise it briefly so the next lookup does not
+                                // hit the same failure first.
+                                lastError = IOException("DNS resolver $candidate returned RCODE $rcode")
+                                markFailure(candidate)
+                                continue
+                            }
+                            failedUntil.remove(candidate)
+                            lastWorking = candidate
+                            storeCache(query, response, prebuiltKey)
+                            return response
+                        }
+                    } catch (t: TimeoutException) {
+                        sent?.let { conn.cancel(it.upstreamId) }
+                        lastError = t
+                        // A single slow query must not tear down a shared connection
+                        // that other queries are still using. Only drop the connection
+                        // when this was the sole in-flight query (it is probably stale),
+                        // and briefly prefer other resolvers afterwards.
+                        if (conn.pendingCount() == 0) {
+                            invalidate(candidate, conn)
+                            markFailure(candidate)
+                        }
+                    } catch (t: Throwable) {
+                        lastError = when (t) {
+                            is ExecutionException -> t.cause ?: t
+                            else -> t
+                        }
+                        invalidate(candidate, conn)
+                        markFailure(candidate)
+                    }
                 }
-            } catch (t: TimeoutException) {
-                sent?.let { conn.cancel(it.upstreamId) }
-                lastError = t
-                // A single slow query must not tear down a shared connection
-                // that other queries are still using. Only drop the connection
-                // when this was the sole in-flight query (it is probably stale),
-                // and briefly prefer other resolvers afterwards.
-                if (conn.pendingCount() == 0) {
-                    invalidate(candidate, conn)
-                    markFailure(candidate)
+                is Attempt.Doh -> {
+                    val endpoint = attempt.endpoint
+                    val key = endpoint.key
+                    var duplex: Duplex? = null
+                    try {
+                        duplex = openDuplexBounded(
+                            endpoint.host,
+                            443,
+                            budget.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        )
+                        val remainingAfterConnect = attemptDeadline - System.currentTimeMillis()
+                        if (remainingAfterConnect <= 0) {
+                            throw IOException("DoH connect to ${endpoint.host} exhausted the attempt budget")
+                        }
+                        val stream = duplex
+                        val exchangeFuture = CompletableFuture<ByteArray>()
+                        try {
+                            exchangePool.execute {
+                                try {
+                                    val response = dohExchange(
+                                        stream,
+                                        endpoint,
+                                        query,
+                                        remainingAfterConnect.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                                    )
+                                    exchangeFuture.complete(response)
+                                } catch (t: Throwable) {
+                                    exchangeFuture.completeExceptionally(t)
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            throw IOException("DoH exchange to ${endpoint.host} could not be scheduled", t)
+                        }
+                        val response = try {
+                            exchangeFuture.get(remainingAfterConnect, TimeUnit.MILLISECONDS)
+                        } catch (t: TimeoutException) {
+                            // Closing the duplex unblocks a read stuck inside
+                            // SSLEngine on a half-open tunnel stream.
+                            runCatching { stream.close() }
+                            exchangeFuture.cancel(true)
+                            throw IOException("DoH exchange to ${endpoint.host} timed out")
+                        } catch (t: ExecutionException) {
+                            throw (t.cause ?: t)
+                        }
+                        if (response.size < 12) {
+                            throw IOException("DoH resolver ${endpoint.host} returned a short response")
+                        }
+                        if ((response[2].toInt() and 0x80) == 0) {
+                            throw IOException("DoH resolver ${endpoint.host} returned a non-response message")
+                        }
+                        if (response[0] != query[0] || response[1] != query[1]) {
+                            throw IOException("DoH resolver ${endpoint.host} returned a mismatched transaction ID")
+                        }
+                        val rcode = response[3].toInt() and 0x0F
+                        if ((rcode == 2 || rcode == 5) && hasMore) {
+                            lastError = IOException("DoH resolver ${endpoint.host} returned RCODE $rcode")
+                            markFailure(key)
+                            continue
+                        }
+                        failedUntil.remove(key)
+                        dohPreferredUntil = System.currentTimeMillis() + DOH_PREFERENCE_MS
+                        storeCache(query, response, prebuiltKey)
+                        return response
+                    } catch (t: Throwable) {
+                        lastError = t
+                        markFailure(key)
+                        // A failed DoH attempt must not keep DoH ahead of the
+                        // standard port-53 resolvers on subsequent lookups.
+                        dohPreferredUntil = 0L
+                    } finally {
+                        duplex?.let { runCatching { it.close() } }
+                    }
                 }
-            } catch (t: Throwable) {
-                lastError = when (t) {
-                    is ExecutionException -> t.cause ?: t
-                    else -> t
-                }
-                invalidate(candidate, conn)
-                markFailure(candidate)
             }
         }
         lastError?.let {
@@ -575,6 +743,7 @@ internal class DnsForwarder(
         if (previous != null) {
             failedUntil.clear()
             lastWorking = null
+            dohPreferredUntil = 0L
             log("Smart Auto DNS: network changed — resetting tunnel DNS failure state")
         }
     }
@@ -609,7 +778,10 @@ internal class DnsForwarder(
 
     private fun runSmartBenchmark(smart: SmartDnsResolver, fingerprint: String) {
         if (closed.get()) return
-        val candidates = smart.candidates()
+        // Private/LAN resolver addresses from the underlying Wi-Fi/SIM network
+        // are not reachable from the remote tunnel exit; benchmarking them over
+        // the tunnel only wastes time and connect slots.
+        val candidates = smart.candidates().filter { isTunnelRoutableResolver(it.address) }
         if (candidates.isEmpty()) {
             log("Smart Auto DNS: no resolver candidates available on this network")
             return
@@ -980,6 +1152,7 @@ internal class DnsForwarder(
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         pool.shutdownNow()
+        exchangePool.shutdownNow()
         connectPool.shutdownNow()
         val snapshot = connections.values.toList()
         connections.clear()
@@ -991,11 +1164,48 @@ internal class DnsForwarder(
         cache.clear()
         failedUntil.clear()
         lastWorking = null
+        dohPreferredUntil = 0L
         benchmarkRunning.set(false)
+    }
+
+    private fun isTunnelRoutableResolver(address: String): Boolean {
+        val value = address.trim().removePrefix("[").removeSuffix("]").lowercase(Locale.ROOT)
+        if (value.isEmpty()) return false
+        if (value == "localhost" || value.endsWith(".localhost") ||
+            value.endsWith(".local") || value.endsWith(".lan")
+        ) return false
+        if (!value.contains('.') && !value.contains(':')) return false
+        if (value.contains(':')) {
+            if (value == "::" || value == "::1" || value == "0:0:0:0:0:0:0:1") return false
+            val mapped = value.substringAfter("::ffff:", "")
+            if (mapped.isNotEmpty() && mapped.contains('.')) return isTunnelRoutableResolver(mapped)
+            val first = value.substringBefore(':').padStart(4, '0').take(4)
+            val b0 = first.substring(0, 2).toIntOrNull(16) ?: return true
+            val b1 = first.substring(2, 4).toIntOrNull(16) ?: return true
+            if ((b0 and 0xFE) == 0xFC) return false // unique local fc00::/7
+            if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return false // link-local fe80::/10
+            if (b0 == 0xFF) return false // multicast
+            return true
+        }
+        val parts = value.split('.')
+        if (parts.size != 4) return true // hostname: resolved by the tunnel exit
+        val nums = parts.map { it.toIntOrNull() ?: return true }
+        if (nums.any { it !in 0..255 }) return true
+        val a = nums[0]
+        val b = nums[1]
+        if (a == 0 || a == 10 || a == 127) return false
+        if (a == 169 && b == 254) return false
+        if (a == 172 && b in 16..31) return false
+        if (a == 192 && b == 168) return false
+        if (a == 100 && b in 64..127) return false // carrier-grade NAT
+        if (a >= 224) return false
+        return true
     }
 
     companion object {
         private const val RESOLVER_FAILURE_COOLDOWN_MS = 30_000L
+        private const val DOH_PREFERENCE_MS = 10 * 60_000L
+        private const val MAX_TCP_ATTEMPTS = 3
         private const val BENCHMARK_RETRY_COOLDOWN_MS = 60_000L
         private val BENCHMARK_DOMAINS = listOf("example.com", "www.google.com")
         private val FALLBACK_RESOLVERS = listOf("1.1.1.1", "9.9.9.9", "8.8.8.8")

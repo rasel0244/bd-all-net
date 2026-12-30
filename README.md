@@ -98,9 +98,11 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.89-release.apk`, 89726503 bytes,
-SHA-256 `5c220007b397bc87528f67938b660b11f029afa759389be28a6bb0af71137317`
-(versionCode 90 / versionName 1.0.89); prior artifacts including
+`bd-all-net-1.0.90-release.apk`, 89751455 bytes,
+SHA-256 `194a69642ea24d4d0b385581bcd9875cc9cb5499b42bf84496f0b877ce8df60d`
+(versionCode 91 / versionName 1.0.90); prior artifacts including
+`bd-all-net-1.0.89-release.apk` (89,726,503 bytes,
+SHA-256 `5c220007b397bc87528f67938b660b11f029afa759389be28a6bb0af71137317`),
 `bd-all-net-1.0.88-release.apk` (89,904,031 bytes,
 SHA-256 `277aa21cafcf736bda2b462dccab6895c89e7f06136ebcc8a5a7f57945abc3df`),
 `bd-all-net-1.0.87-release.apk` (89,900,403 bytes,
@@ -132,6 +134,36 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.90 VLESS/tunnel DNS resilience release:
+- Fixed tunnel DNS lookups stalling until the whole verification deadline when
+  a preferred resolver was dead or slow on port 53. `DnsForwarder.resolve`
+  now gives every attempt its own deadline slice: healthy port-53 resolvers
+  share the port-53 phase while a reserve is kept for fallback, cooled-down
+  resolvers cannot starve later candidates, and once a tunneled DoH endpoint
+  succeeds it is preferred (~10 min) without re-paying port-53 timeouts.
+- Added tunnel-only DNS-over-HTTPS (`DnsOverHttps.kt`): RFC 8484 POST over
+  port 443 to `cloudflare-dns.com` / `dns.google` through the existing
+  connector/`Duplex` (SNI + hostname verification, HTTP content-length and
+  chunked parsing, per-attempt deadline with duplex close). No direct or local
+  DNS path is used, and responses are validated (QR/ID/RCODE/cache) before use.
+- Smart DNS / benchmark resolver candidates now skip private/LAN/loopback/
+  link-local/CGNAT/IPv6-ULA addresses that Xray freedom cannot reach through
+  the tunnel; `probe` no longer launches the Smart DNS benchmark, removing
+  verification-time contention.
+- Preserved real DNS verification (`probe` QR=1/NOERROR/ancount>0), identical-
+  query coalescing/cache, SlowDNS RX/VX/FT/AUTO/HC, DNSTT, VLESS/VMess/Trojan/
+  SSH, UI, package identity and signing.
+- Verification: host-JVM VlessDnsFixHarness 10/0 (real DoH TLS+HTTP to both
+  endpoints, dead-primary failover, port-53 fail -> DoH fallback over 443,
+  DoH preference, hanging DoH deadline, private-resolver filtering) plus all
+  existing JVM regressions PASS (VlessDns 75/0, DnsBehavior 14/0, DnsLock 6/0,
+  DnsTimeout 4/0, Tun2Socks 24/0, TcpDeep 26/0, Protocol 43/0, Phase4 31/0,
+  Phase7 12/0, ClipboardJsonImport 21/0, ReconnectPolicy 51/0, Bench/Phase6
+  rc=0); Gradle compileReleaseKotlin/lintRelease/testReleaseUnitTest/
+  assembleRelease PASS; APK versionCode 91 / versionName 1.0.90, v2 cert
+  unchanged. Real-device/ADB and live VPS port-53/DoH testing NOT TESTED
+  (no device or VPS access); on-device behaviour is not claimed.
 
 v1.0.89 SlowDNS HC KCP ACKNoDelay + adaptive poll pipeline release:
 - Rebuilt the separate HTTP Custom HC tunnel client (`libhcslowdns.so`) for
