@@ -98,9 +98,11 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.88-release.apk`, 89904031 bytes,
-SHA-256 `277aa21cafcf736bda2b462dccab6895c89e7f06136ebcc8a5a7f57945abc3df`
-(versionCode 89 / versionName 1.0.88); prior artifacts including
+`bd-all-net-1.0.89-release.apk`, 89726503 bytes,
+SHA-256 `5c220007b397bc87528f67938b660b11f029afa759389be28a6bb0af71137317`
+(versionCode 90 / versionName 1.0.89); prior artifacts including
+`bd-all-net-1.0.88-release.apk` (89,904,031 bytes,
+SHA-256 `277aa21cafcf736bda2b462dccab6895c89e7f06136ebcc8a5a7f57945abc3df`),
 `bd-all-net-1.0.87-release.apk` (89,900,403 bytes,
 SHA-256 `4268130a4c0e22318797ce2f54c17f4d05ec1efdd13504aa56b1b0f30defe5de`),
 `bd-all-net-1.0.86-release.apk` (89,887,575 bytes,
@@ -130,6 +132,45 @@ Android support: minSdk 28 (Android 9), compileSdk 35 and targetSdk 35
 (latest stable platform available in the installed Android SDK). The generated
 APK is a universal APK containing both armeabi-v7a (32-bit ARM) and arm64-v8a
 (64-bit ARM) native libraries.
+
+v1.0.89 SlowDNS HC KCP ACKNoDelay + adaptive poll pipeline release:
+- Rebuilt the separate HTTP Custom HC tunnel client (`libhcslowdns.so`) for
+  arm64-v8a and armeabi-v7a from the clean-room `dnstt-hc` Go source with
+  verified client-only KCP/DNS transport tuning: `-kcp-acknodelay` now
+  defaults true (flush ACKs immediately, wire-compatible), KCP receive
+  window default raised 256 -> 1024 packets (send window remains 3072),
+  `-poll-limit` default 16 -> 32 and new `-poll-boost` default 2 (extra
+  empty poll tokens queued per received response, standard dnstt polling
+  protocol). Existing `-kcp-snd`, `-kcp-rcv`, `-poll-limit`, `-poll-boost`,
+  `-kcp-nodelay/-interval/-fastresend`, `-type`, `-mtu`, `-hc` overrides are
+  preserved; `libdnstt.so` (standard SlowDNS), Xray/VLESS/VMess/Trojan/SSH,
+  SlowDNS AUTO/FT/RX/VX/TXT/NULL, DNS/profiles/import-export/UI and
+  auto-reconnect are unchanged.
+- Source study of HTTP Custom v8.1.22 `libaio.so` recovered
+  `configureClientKCP` (`StreamMode`, `SetNoDelay(1,20,2,1)`,
+  `SetACKNoDelay(true)`, `SetWriteDelay(false)`, `SetWindowSize`,
+  `SetMtu`) and automatic session/calibration/resolver-pool symbols. Only
+  wire-compatible, offline-measurable client mechanisms were adopted; no
+  HTTP Custom binary/code was copied, and multi-session bonding/calibration
+  was not added (single-session HC client, unverified without device/server).
+- Host-only A/B benchmarks (loopback + deterministic UDP delay/jitter/loss
+  proxy, TXT/NULL/FT/RX/VX) with the rebuilt client defaults vs previous
+  defaults: 30 ms WAN emulation 2 MiB DL median 845 -> 2396 KB/s (2.8x);
+  40 ms + 0.5% loss 1 MiB DL 259 -> 771 KB/s (3.0x), 9 rounds, ping ~98 ms
+  unchanged, client CPU lower, RSS ~12 MB; 2-session loss aggregate 377 ->
+  1084 KB/s; sustained 8 MiB DL/2 MiB UL 1.90 MB/s DL / 310 KB/s UL with no
+  timeouts; all five record types improved ~2.1-2.7x at 0.5% loss. These
+  are host/emulated-path measurements, NOT HTTP Custom or on-device results.
+- Verification: Go tests PASS; rebuilt arm64 `libhcslowdns.so` SHA-256
+  `eaec06594c921228ad8dfc5720b0e8748cbccc5e3a48d2b13caa65d2141143a7`,
+  armeabi-v7a `2011431afdbf7c03f1058965f16bafce9d0dbf8e95ef87d24f9d13d531bf1cc5`;
+  default-flag smoke all 5 types PASS; host-JVM regressions all PASS
+  (Tun2Socks 24/0, TcpDeep 26/0, DnsBehavior 14/0, DnsLock 6/0, DnsTimeout
+  4/0, Phase4 31/0, Protocol 43/0, Phase7 12/0, VlessDns 75/0,
+  ClipboardJsonImport 21/0, ReconnectPolicy 51/0, Bench rc=0, Phase6 rc=0);
+  compileReleaseKotlin/lintRelease/testReleaseUnitTest/assembleRelease PASS;
+  signed APK v2 certificate unchanged. Real-device/ADB and live server
+  testing NOT TESTED (no device/VPS access); no on-device speed claim.
 
 v1.0.88 DNS identical-query coalescing + clipboard JSON VLESS import release:
 - Clipboard paste now accepts standalone JSON object/array payloads (for
