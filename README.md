@@ -98,8 +98,8 @@ the repository before signing.
 
 APK output: `app/build/outputs/apk/release/app-release.apk`
 (copy + checksum in `dist/`). Current artifact:
-`bd-all-net-1.0.90-release.apk`, 89751455 bytes,
-SHA-256 `194a69642ea24d4d0b385581bcd9875cc9cb5499b42bf84496f0b877ce8df60d`
+`bd-all-net-1.0.90-release.apk`, 89751463 bytes,
+SHA-256 `4e012fb2f84e54765d1426e77fa8af41edd0c96ad4e9a17d3bc23d25a8e39734`
 (versionCode 91 / versionName 1.0.90); prior artifacts including
 `bd-all-net-1.0.89-release.apk` (89,726,503 bytes,
 SHA-256 `5c220007b397bc87528f67938b660b11f029afa759389be28a6bb0af71137317`),
