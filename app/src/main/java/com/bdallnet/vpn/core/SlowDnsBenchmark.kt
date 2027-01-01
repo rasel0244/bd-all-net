@@ -305,7 +305,7 @@ object SlowDnsBenchmark {
                 runner = createdRunner
                 resources.runner.set(createdRunner)
                 child.onCancel { stopAsync("dnstt") { createdRunner.stop() } }
-                val port = createdRunner.start(profile, resolver, type)
+                val port = createdRunner.start(profile, resolver, type, network = SlowDnsProbe.selectedNetwork())
                 child.throwIfCancelled()
 
                 val activeConnector: ProxyConnector

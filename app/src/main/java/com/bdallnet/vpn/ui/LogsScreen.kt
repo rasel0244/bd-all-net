@@ -1,5 +1,9 @@
 package com.bdallnet.vpn.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.PersistableBundle
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +26,8 @@ import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -74,6 +80,18 @@ private sealed interface LogEntry {
     data class Disconnected(override val time: Long) : LogEntry
 }
 
+private const val CONNECTED_TEXT = "Successfully Connected ✅"
+private const val DISCONNECTED_TEXT = "Disconnected"
+
+private fun clipboardText(entries: List<LogEntry>): String = entries.joinToString("\n") { entry ->
+    val message = when (entry) {
+        is LogEntry.Text -> entry.line.message
+        is LogEntry.Connected -> CONNECTED_TEXT
+        is LogEntry.Disconnected -> DISCONNECTED_TEXT
+    }
+    "${Fmt.time(entry.time)} $message"
+}
+
 private fun isRedundantDisconnectText(line: LogLine): Boolean {
     if (line.level != LogLine.Level.INFO) return false
     val text = line.message.trim()
@@ -83,6 +101,7 @@ private fun isRedundantDisconnectText(line: LogLine): Boolean {
 
 @Composable
 fun LogsScreen() {
+    val context = LocalContext.current
     val lines by LogStore.lines.collectAsState()
     val phase by VpnStatus.phase.collectAsState()
     val sessionStart by VpnStatus.sessionStart.collectAsState()
@@ -148,16 +167,33 @@ fun LogsScreen() {
             VpnPhase.CONNECTING, VpnPhase.RECONNECTING, VpnPhase.ERROR ->
                 appendUseful(newLines)
         }
+        // The UI holds its own history across reconnects, independently of LogStore.
+        val excess = timeline.size - LogStore.MAX_LINES
+        if (excess > 0) timeline.removeRange(0, excess)
         previousPhase = phase
     }
 
-    LaunchedEffect(timeline.size) {
+    LaunchedEffect(timeline.lastOrNull()) {
         if (timeline.isNotEmpty()) {
             listState.animateScrollToItem(timeline.size - 1)
         }
     }
 
     Column(Modifier.fillMaxSize()) {
+        TextButton(enabled = timeline.isNotEmpty(), onClick = {
+            val message = try {
+                val clip = ClipData.newPlainText("Logs", clipboardText(timeline))
+                // Hide the log preview on Android versions that support sensitive clips.
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+                checkNotNull(context.getSystemService(ClipboardManager::class.java)).setPrimaryClip(clip)
+                "Logs copied"
+            } catch (_: Exception) {
+                "Could not copy logs"
+            }
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }) { Text("Copy All") }
         AppHeader(
             title = "Logs",
             trailing = {
@@ -239,7 +275,7 @@ private fun ConnectedLogCard(time: Long) {
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "Successfully Connected ✅",
+                text = CONNECTED_TEXT,
                 fontSize = 12.5.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
@@ -275,7 +311,7 @@ private fun DisconnectedLogCard(time: Long) {
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "Disconnected",
+                text = DISCONNECTED_TEXT,
                 fontSize = 12.5.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,

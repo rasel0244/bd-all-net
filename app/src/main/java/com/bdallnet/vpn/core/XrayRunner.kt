@@ -1,10 +1,9 @@
 package com.bdallnet.vpn.core
 
 import android.content.Context
+import com.bdallnet.vpn.data.DiagnosticLog
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.model.Profile
-import com.bdallnet.vpn.model.Protocol
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -32,8 +31,32 @@ class XrayRunner(private val context: Context) {
 
         val port = findFreePort()
         val configFile = File(context.filesDir, "xray-config.json")
-        configFile.writeText(
-            buildConfig(profile, port, endpointHost, endpointPort, multiplex).toString(2)
+        val dialHost = endpointHost?.trim()?.takeIf { it.isNotBlank() } ?: profile.server.trim()
+        val dialPort = endpointPort ?: profile.port
+        val tls = resolveTls(profile, dialHost, dialPort)
+        val configJson = XrayConfigBuilder.build(
+            profile = profile,
+            socksPort = port,
+            endpointHost = endpointHost,
+            endpointPort = endpointPort,
+            multiplex = multiplex,
+            pin = tls.pin
+        )
+        configFile.writeText(configJson)
+        val config = JSONObject(configJson)
+        val routing = config.optJSONObject("routing")
+        val outboundMode = when {
+            profile.wsPath.isNotBlank() && profile.security.equals("tls", true) -> "ws+tls"
+            profile.wsPath.isNotBlank() -> "ws+none"
+            profile.security.equals("tls", true) -> "tcp+tls"
+            else -> "tcp+none"
+        }
+        DiagnosticLog.stage(
+            "XRAY_ROUTING",
+            "outboundTag=proxy outbound=$outboundMode endpoint=${endpointHost?.trim()?.takeIf { it.isNotBlank() } ?: profile.server}:${endpointPort ?: profile.port} " +
+                "transportPort=${outboundPort(profile, endpointPort)} security=${profile.security.trim().lowercase().ifBlank { "none" }} " +
+                "domainStrategy=${routing?.optString("domainStrategy").orEmpty()} " +
+                "rules=port53->proxy sniffing=disabled udp=${true}"
         )
 
         val pb = ProcessBuilder(binary, "run", "-c", configFile.absolutePath)
@@ -42,9 +65,24 @@ class XrayRunner(private val context: Context) {
         val env = pb.environment()
         env["XRAY_LOCATION_ASSET"] = File(context.filesDir, "assets").absolutePath
 
-        LogStore.info("Xray: starting core on 127.0.0.1:$port (${profile.protocol.label})")
+        val endpoint = "${endpointHost?.trim()?.takeIf { it.isNotBlank() } ?: profile.server}:${endpointPort ?: profile.port}"
+        DiagnosticLog.stage(
+            "XRAY_STARTED",
+            "protocol=${profile.protocol.label} localSocksPort=$port outbound=$endpoint " +
+                "network=${if (profile.wsPath.isNotBlank()) "ws" else "tcp"} " +
+                "tls=${profile.security.equals("tls", true)}"
+        )
+        LogStore.info(
+            "Xray: starting core on 127.0.0.1:$port (${profile.protocol.label}) " +
+                "outbound=$endpoint"
+        )
         val p = pb.start()
+        DiagnosticLog.stage(
+            "XRAY_PROCESS_LAUNCHED",
+            "pid=${processPid(p)} localSocksPort=$port"
+        )
         val tailRunner = ProcessTail(p, "xray") { line ->
+            DiagnosticLog.xray(line)
             if (line.isNotBlank()) LogStore.info("xray: ${line.trim()}")
         }
         synchronized(stateLock) {
@@ -61,6 +99,12 @@ class XrayRunner(private val context: Context) {
         val ready = waitForTcpPort(port, 15_000) { p.isAlive && !stopped }
         if (!ready) {
             val detail = tailRunner.tail().takeIf { it.isNotBlank() } ?: "no output"
+            if (tls.hasPin && looksLikeTlsRejection(detail)) {
+                // The pinned certificate changed (renewal/rotation). Drop the
+                // cached pin so the next attempt captures the new one instead
+                // of failing forever.
+                XrayTlsPin.invalidate(context, profile, endpointHost, endpointPort)
+            }
             stop()
             if (stopped) throw IllegalStateException("Xray core start was cancelled")
             throw IllegalStateException("Xray core did not start.\n$detail")
@@ -71,12 +115,32 @@ class XrayRunner(private val context: Context) {
         }
         socksPort = port
         LogStore.info("Xray: SOCKS5 inbound ready")
+        DiagnosticLog.stage(
+            "XRAY_SOCKS_READY",
+            "localSocksPort=$port pid=${processPid(p)}"
+        )
         return port
+    }
+
+    /**
+     * Real pid of the core process, or -1 when the platform cannot report it.
+     * `Process.pid()` returns an int; casting that reflection result to Long
+     * threw for every launch, so the diagnostic always printed pid=-1 and a
+     * dead core could not be told apart from a live one.
+     */
+    private fun processPid(p: Process): Long = try {
+        (p.javaClass.getMethod("pid").invoke(p) as? Number)?.toLong() ?: -1L
+    } catch (_: Throwable) {
+        -1L
     }
 
     /** True while the real Xray process is still running (not stopped/closed). */
     fun isAlive(): Boolean = synchronized(stateLock) {
         !stopped && process?.isAlive == true
+    }
+
+    fun watchExit(callback: () -> Unit) = synchronized(stateLock) {
+        tail?.onExit = callback
     }
 
     fun stop() {
@@ -91,135 +155,85 @@ class XrayRunner(private val context: Context) {
         }
         if (p != null) {
             runCatching { p.destroy() }
-            runCatching {
+            try {
                 if (!p.waitFor(1500, TimeUnit.MILLISECONDS)) {
                     p.destroyForcibly()
                     p.waitFor(1000, TimeUnit.MILLISECONDS)
                 }
+            } catch (_: InterruptedException) {
+                runCatching { p.destroyForcibly() }
+                Thread.currentThread().interrupt()
             }
         }
         t?.stop()
     }
 
-    private fun buildConfig(
-        profile: Profile,
-        socksPort: Int,
-        endpointHost: String? = null,
-        endpointPort: Int? = null,
-        multiplex: Boolean = false
-    ): JSONObject {
-        val targetHost = profile.server.trim()
-        val host = endpointHost?.trim()?.takeIf { it.isNotBlank() } ?: targetHost
-        val port = endpointPort ?: profile.port
+    /**
+     * Resolve how TLS is set up for this connect.
+     *
+     * `tlsSettings.allowInsecure` was removed from the bundled core, so a
+     * profile that requested it is upgraded rather than degraded: if the
+     * certificate verifies against the system CAs the profile simply gets real
+     * verification, otherwise the leaf certificate is pinned. The pin is only
+     * computed for such profiles, so a normal profile never pays for a probe.
+     */
+    private fun resolveTls(profile: Profile, dialHost: String, dialPort: Int): XrayTlsPin.Resolution {
+        if (!XrayConfigBuilder.usesTls(profile)) {
+            return XrayTlsPin.Resolution(XrayTlsPin.Mode.UNAVAILABLE, detail = "security=none")
+        }
+        if (!profile.allowInsecure) {
+            DiagnosticLog.stage(
+                "XRAY_TLS_MODE",
+                "mode=system-ca reason=default profile=${profile.id}"
+            )
+            return XrayTlsPin.Resolution(XrayTlsPin.Mode.VERIFIED, detail = "system CA verification")
+        }
+        val resolution = XrayTlsPin.resolve(context, profile, dialHost, dialPort)
+        when (resolution.mode) {
+            XrayTlsPin.Mode.PINNED -> LogStore.info(
+                "Xray: TLS pinned to this server's certificate " +
+                    "(allow-insecure profile, verification kept)"
+            )
+            XrayTlsPin.Mode.VERIFIED -> LogStore.info(
+                "Xray: server certificate verifies normally; secure TLS kept " +
+                    "(allow-insecure profile)"
+            )
+            XrayTlsPin.Mode.UNAVAILABLE -> LogStore.warn(
+                "Xray: relaxed TLS was requested but this core cannot skip " +
+                    "verification. Falling back to secure verification: ${resolution.detail}"
+            )
+        }
+        DiagnosticLog.stage(
+            "XRAY_TLS_MODE",
+            "mode=${if (resolution.mode == XrayTlsPin.Mode.PINNED) "pin" else "system-ca"} " +
+                "allowInsecure=${profile.allowInsecure} pinPrefix=${resolution.pin.take(12)} " +
+                "elapsedMs=${resolution.elapsedMs} cached=${resolution.fromCache} " +
+                "detail=${resolution.detail.take(120)}"
+        )
+        return resolution
+    }
 
-        val streamSettings = JSONObject()
-        streamSettings.put("network", if (profile.wsPath.isNotBlank()) "ws" else "tcp")
-        if (profile.security.equals("tls", true)) {
-            streamSettings.put("security", "tls")
-            // The tunnel endpoint is 127.0.0.1, but TLS/SNI must still be the
-            // real remote server name, never the loopback address.
-            val serverName = profile.sni.trim().ifBlank { targetHost }
-            streamSettings.put("tlsSettings", JSONObject().apply {
-                put("serverName", serverName)
-                val fingerprint = profile.tlsFingerprint.trim().lowercase()
-                if (fingerprint.isNotBlank() && fingerprint != "none") {
-                    put("fingerprint", fingerprint)
-                }
-                val alpnValues = if (profile.alpn.isBlank()) {
-                    // Legacy profiles without an explicit ALPN field keep the
-                    // original behavior: http/1.1 only for WebSocket.
-                    if (profile.wsPath.isNotBlank()) listOf("http/1.1") else emptyList()
-                } else {
-                    profile.alpn.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                }
-                if (alpnValues.isNotEmpty()) {
-                    put("alpn", JSONArray().apply { alpnValues.forEach { put(it) } })
-                }
-                if (profile.allowInsecure) {
-                    put("allowInsecure", true)
-                }
-            })
-        } else {
-            streamSettings.put("security", "none")
-        }
-        if (profile.wsPath.isNotBlank()) {
-            streamSettings.put("wsSettings", JSONObject().apply {
-                put("path", profile.wsPath)
-                put("host", profile.wsHost.trim().ifBlank { profile.sni.trim().ifBlank { targetHost } })
-            })
-        }
-        // Keep long-lived tunnel sockets responsive and healthy on mobile
-        // networks without changing the protocol or server configuration.
-        streamSettings.put("sockopt", JSONObject().apply {
-            put("tcpNoDelay", true)
-            put("tcpKeepAliveInterval", 30)
-        })
+    private fun outboundPort(profile: Profile, endpointPort: Int?): Int =
+        endpointPort ?: profile.port
 
-        val outbound = JSONObject()
-        // Xray-core 26.12+ uses flat outbound settings ("address"/"port" at
-        // the top of settings); the legacy vnext/servers arrays were removed.
-        when (profile.protocol) {
-            Protocol.VLESS -> {
-                outbound.put("protocol", "vless")
-                outbound.put("settings", JSONObject().apply {
-                    put("address", host)
-                    put("port", port)
-                    put("id", profile.uuid.trim())
-                    put("encryption", profile.vlessEncryption.trim().ifBlank { "none" })
-                    put("flow", "")
-                    if (multiplex) {
-                        // Xray 26.12 multiplex pools logical streams over one
-                        // physical connection. Measured on the live server:
-                        // repeated request latency ~3.3s -> ~1.3s and 4-stream
-                        // aggregate ~580 KB/s -> ~1.0 MB/s. Caller disables
-                        // this and falls back if a server rejects mux.
-                        put("multiplex", JSONObject().apply {
-                            put("maxInnerConns", 8)
-                        })
-                    }
-                })
-            }
-            Protocol.VMESS -> {
-                outbound.put("protocol", "vmess")
-                outbound.put("settings", JSONObject().apply {
-                    put("address", host)
-                    put("port", port)
-                    put("id", profile.uuid.trim())
-                    put("security", profile.vmessSecurity.ifBlank { "auto" })
-                    if (multiplex) {
-                        put("multiplex", JSONObject().apply {
-                            put("maxInnerConns", 8)
-                        })
-                    }
-                })
-            }
-            Protocol.TROJAN -> {
-                outbound.put("protocol", "trojan")
-                outbound.put("settings", JSONObject().apply {
-                    put("address", host)
-                    put("port", port)
-                    put("password", profile.password)
-                })
-            }
-            else -> throw IllegalArgumentException("${profile.protocol.label} is not handled by Xray")
-        }
-        outbound.put("streamSettings", streamSettings)
-        outbound.put("tag", "proxy")
-
-        return JSONObject().apply {
-            put("log", JSONObject().put("loglevel", "warning"))
-            put("inbounds", JSONArray().put(JSONObject().apply {
-                put("tag", "socks-in")
-                put("listen", "127.0.0.1")
-                put("port", socksPort)
-                put("protocol", "socks")
-                put("settings", JSONObject().apply {
-                    put("auth", "noauth")
-                    put("udp", false)
-                })
-            }))
-            put("outbounds", JSONArray().put(outbound))
-        }
+    /**
+     * True when the core output indicates the peer certificate no longer
+     * matches the stored pin, i.e. the certificate was rotated. Only then is the
+     * cached pin discarded; any other failure keeps it for the next attempt.
+     */
+    private fun looksLikeTlsRejection(detail: String): Boolean {
+        val text = detail.lowercase()
+        // Only a genuine certificate/pin rejection means the pinned leaf
+        // changed. A generic "handshake" or "tls:" mention also happens on a
+        // plain network failure, and throwing away a good pin there would cost
+        // an extra probe on the very next attempt.
+        return listOf(
+            "certificate",
+            "pinnedpeercert",
+            "x509",
+            "unknowncertificateauthority",
+            "bad_certificate"
+        ).any { text.contains(it) }
     }
 
     private fun findFreePort(): Int =

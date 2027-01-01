@@ -8,6 +8,7 @@ class BdApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        com.bdallnet.vpn.data.DiagnosticLog.startup()
         UsageRepository.load()
     }
 

@@ -43,6 +43,8 @@ object VpnStatus {
     val reconnectMaxAttempts = MutableStateFlow(ReconnectPolicy.MAX_AUTO_RECONNECT)
     /** Accurate user-facing status for the reconnect/wait-for-network state. */
     val reconnectMessage = MutableStateFlow("")
+    /** Real measured ping (HTTP RTT through the active tunnel), 0 until measured. */
+    val tunnelPingMs = MutableStateFlow(0L)
     /** True while the tunnel is waiting for an underlying network to return. */
     val waitingForNetwork = MutableStateFlow(false)
 
@@ -65,6 +67,7 @@ object VpnStatus {
         connectivityJitterMs.value = 0
         connectivityProbeLossPct.value = 0
         connectivityProbes.value = 0
+        tunnelPingMs.value = 0L
         resetReconnectState()
     }
 

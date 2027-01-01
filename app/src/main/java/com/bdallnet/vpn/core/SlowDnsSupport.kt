@@ -2,6 +2,23 @@ package com.bdallnet.vpn.core
 
 /** Shared helpers for the SlowDNS (dnstt) client and its connectivity probes. */
 object SlowDnsSupport {
+    fun validAddress(value: String): Boolean {
+        val raw = value.removeSurrounding("[", "]")
+        if (':' in raw) return raw.matches(Regex("[0-9a-fA-F:.]+")) &&
+            runCatching { java.net.InetAddress.getByName(raw) }.isSuccess
+        if (raw != value || raw.equals("auto", true) || raw.length !in 1..253) return false
+        val labels = raw.removeSuffix(".").split('.')
+        if (labels.all { label -> label.all { it.isDigit() } }) return labels.size == 4 &&
+            labels.all { (it.toIntOrNull() ?: -1) in 0..255 }
+        return labels.all { it.matches(Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")) }
+    }
+
+    fun validResolver(value: String): Boolean {
+        if (validAddress(value)) return true
+        val port = value.substringAfterLast(':', "").toIntOrNull() ?: return false
+        val host = value.substringBeforeLast(':')
+        return port in 1..65535 && (':' !in host || host.startsWith('[')) && validAddress(host)
+    }
 
     /** dnstt expects 64 hex digits; accept a base64 key and convert it. */
     fun normalizePubkey(raw: String): String {

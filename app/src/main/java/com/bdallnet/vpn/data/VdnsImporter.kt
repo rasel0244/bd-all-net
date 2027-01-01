@@ -633,6 +633,8 @@ object VdnsImporter {
 
     /** Identity ignores names, expiry and bookkeeping so re-imports are caught. */
     fun identityKey(profile: Profile): String = listOf(
+        profile.slowDnsOn.toString(), profile.sshPayload, profile.sshProxy,
+        profile.proxyOn.toString(), profile.sshOptions.username, profile.sshOptions.password, profile.sshOptions.payloadEnabled.toString(),
         profile.protocol.name,
         profile.server.trim().lowercase(Locale.ROOT),
         profile.port.toString(),

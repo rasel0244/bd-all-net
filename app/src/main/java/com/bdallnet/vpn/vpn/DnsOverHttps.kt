@@ -55,11 +55,49 @@ internal object DnsOverHttps {
         val deadline = System.nanoTime() + budget * 1_000_000L
         val engine = createEngine(sslContext, endpoint.host)
         val tls = TlsChannel(engine, duplex, deadline)
+        val id = "${query[0].toInt() and 255}:${query[1].toInt() and 255}"
+        var stage = "TLS handshake"
+        fun event(message: String) = com.bdallnet.vpn.data.DiagnosticLog.event("DOH id=$id host=${endpoint.host} $message")
+        try {
+            event("TLS handshake begin; SNI=${endpoint.host}; hostname verification=HTTPS; ALPN=default; budgetMs=$budget")
+            tls.handshake()
+            event("TLS handshake complete; protocol=${engine.session.protocol}; cipher=${engine.session.cipherSuite}")
+            stage = "HTTP request"
+            val request = buildRequest(endpoint, query)
+            tls.writeAll(request)
+            event("HTTP POST sent; dnsBytes=${query.size}")
+            stage = "HTTP response"
+            val response = tls.readHttpResponse(MAX_RESPONSE_BYTES)
+            val status = Regex("HTTP/[0-9.]+ [0-9]{3}").find(String(response, StandardCharsets.US_ASCII).substringBefore("\r\n"))?.value ?: "invalid status line"
+            event("HTTP response received; bytes=${response.size}; status=$status")
+            stage = "HTTP validation"
+            val body = parseHttpBody(response)
+            event("HTTP validation complete; dnsBytes=${body.size}")
+            return body
+        } catch (t: Throwable) {
+            event("$stage failed: ${t.javaClass.name}: ${t.message}; cause=${t.cause?.javaClass?.name}: ${t.cause?.message}")
+            throw t
+        }
+    }
+
+    /** Reuse the verified TLS channel; all I/O stays on the supplied proxy stream. */
+    val internetChecks = listOf(Endpoint("www.cloudflare.com", "/cdn-cgi/trace"), Endpoint("www.google.com", "/robots.txt"))
+
+    fun verifyInternet(duplex: Duplex, endpoint: Endpoint, deadlineNs: Long) {
+        val tls = TlsChannel(createEngine(defaultTlsContext, endpoint.host), duplex, deadlineNs)
         tls.handshake()
-        val request = buildRequest(endpoint, query)
-        tls.writeAll(request)
-        val response = tls.readHttpResponse(MAX_RESPONSE_BYTES)
-        return parseHttpBody(response)
+        tls.writeAll("GET ${endpoint.path} HTTP/1.1\r\nHost: ${endpoint.host}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+        requireInternetBody(tls.readHttpResponse(65536), endpoint)
+    }
+
+    internal fun requireInternetBody(response: ByteArray, endpoint: Endpoint) {
+        val body = parseHttpBody(response).toString(Charsets.UTF_8)
+        val valid = when (endpoint) {
+            internetChecks[0] -> body.lineSequence().any { it == "h=${endpoint.host}" } && body.contains("\ntls=TLS")
+            internetChecks[1] -> body.startsWith("User-agent:") && body.contains("\nDisallow: /")
+            else -> false
+        }
+        if (!valid) throw IOException("Unexpected HTTPS payload")
     }
 
     private fun createEngine(context: SSLContext, host: String): SSLEngine {
@@ -103,6 +141,7 @@ internal object DnsOverHttps {
         private var netOutBuf: ByteBuffer =
             ByteBuffer.allocate(maxOf(engine.session.packetBufferSize, 16_384) + 64)
         private var appOut = ByteArray(0)
+        private var firstPeerBytes = false
 
         private fun remainingMs(): Long =
             TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
@@ -181,6 +220,10 @@ internal object DnsOverHttps {
                 if (n < 0) return false
             } while (n == 0)
             peerNetBuf.position(peerNetBuf.position() + n)
+            if (!firstPeerBytes) {
+                firstPeerBytes = true
+                com.bdallnet.vpn.data.DiagnosticLog.event("DOH TLS peer bytes received; host=${engine.peerHost}; bytes=$n")
+            }
             return true
         }
 
@@ -203,6 +246,7 @@ internal object DnsOverHttps {
                     SSLEngineResult.HandshakeStatus.NEED_TASK -> handleTasks()
                     SSLEngineResult.HandshakeStatus.NEED_WRAP -> {
                         wrapAndFlush()
+                        if (!sentClientHello) com.bdallnet.vpn.data.DiagnosticLog.event("DOH TLS ClientHello sent; host=${engine.peerHost}")
                         sentClientHello = true
                     }
                     SSLEngineResult.HandshakeStatus.NEED_UNWRAP -> {

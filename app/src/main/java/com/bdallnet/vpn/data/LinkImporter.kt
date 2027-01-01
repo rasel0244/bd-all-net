@@ -34,12 +34,12 @@ object LinkImporter {
     private const val MAX_INPUT_CHARS = 512 * 1024
     private const val MAX_PROFILES = 100
 
-    private val UUID_REGEX = Regex(
+    internal val UUID_REGEX = Regex(
         "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     )
     private val HEX64_REGEX = Regex("^[0-9a-fA-F]{64}$")
-    private val LINK_REGEX = Regex("(?:vless|vmess|trojan)://[^\\s<>\"']+")
-    private val VMESS_SECURITY = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305")
+    private val LINK_REGEX = Regex("(?:vless|vmess|trojan|ssh)://[^\\s<>\"']+", RegexOption.IGNORE_CASE)
+    internal val VMESS_SECURITY = setOf("auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305")
 
     private data class SlowDnsMeta(
         val host: String = "",
@@ -50,13 +50,19 @@ object LinkImporter {
         val dnsType: DnsType = DnsType.AUTO
     )
 
-    fun parse(text: String): LinkImportResult {
+    fun parse(text: String): LinkImportResult = parse(text, false)
+
+    // A missing mux flag leaves an editor draft's setting intact. Standalone
+    // imports keep their existing explicit OFF default.
+    fun parseForEditor(text: String): LinkImportResult = parse(text, true)
+
+    private fun parse(text: String, editing: Boolean): LinkImportResult {
         if (text.length > MAX_INPUT_CHARS) {
             throw VdnsException("Pasted text is too large (limit ${MAX_INPUT_CHARS / 1024} KB).")
         }
         val cleaned = text.replace("\uFEFF", "").trim()
         if (cleaned.isEmpty()) {
-            throw VdnsException("Paste a vless://, vmess:// or trojan:// link, account card or JSON config.")
+            throw VdnsException("Paste a VLESS, VMess, Trojan or SSH link, account card or JSON config.")
         }
         if (cleaned.startsWith("{") || cleaned.startsWith("[")) {
             return parseJsonConfig(cleaned)
@@ -64,12 +70,16 @@ object LinkImporter {
 
         val meta = extractSlowDnsMeta(cleaned)
         val links = LINK_REGEX.findAll(cleaned)
-            .map { htmlUnescape(it.value).trimEnd('.', ',', ';', ')', ']', '}') }
+            .map {
+                val link = htmlUnescape(it.value).trimEnd('.', ',', ';', ')', '}')
+                if (link.startsWith("ssh://", true) && link.substringAfter('@').startsWith('[')) link
+                else link.trimEnd(']')
+            }
             .distinct()
             .toList()
         if (links.isEmpty()) {
             throw VdnsException(
-                "No vless://, vmess:// or trojan:// link was found in the pasted text."
+                "No VLESS, VMess, Trojan or SSH link found."
             )
         }
         if (links.size > MAX_PROFILES) {
@@ -81,11 +91,11 @@ object LinkImporter {
         val usedNames = mutableMapOf<String, Int>()
         for (link in links) {
             try {
-                val profile = parseLink(link, meta) ?: continue
+                val profile = parseLink(link, meta, editing) ?: continue
                 val uniqueName = uniqueName(profile.name.ifBlank { profile.server }, usedNames)
                 profiles += profile.copy(name = uniqueName)
             } catch (e: VdnsException) {
-                skipped += "${link.take(60)}…: ${e.message}"
+                skipped += "${link.substringBefore("://")} link: ${e.message}"
             }
         }
         if (profiles.isEmpty()) {
@@ -119,19 +129,38 @@ object LinkImporter {
         return if (count == 1) base else "$base #$count"
     }
 
-    private fun parseLink(link: String, meta: SlowDnsMeta): Profile? {
+    private fun parseLink(link: String, meta: SlowDnsMeta, editing: Boolean): Profile? {
         return when {
-            link.startsWith("vless://", ignoreCase = true) -> parseVless(link, meta)
+            link.startsWith("ssh://", true) -> parseSsh(link)
+            link.startsWith("vless://", ignoreCase = true) -> parseVless(link, meta, editing)
             link.startsWith("trojan://", ignoreCase = true) -> parseTrojan(link, meta)
-            link.startsWith("vmess://", ignoreCase = true) -> parseVmess(link, meta)
+            link.startsWith("vmess://", ignoreCase = true) -> parseVmess(link, meta, editing)
             else -> throw VdnsException("unsupported link type")
         }
     }
 
+    private fun parseSsh(link: String): Profile {
+        val uri = try { java.net.URI(link) } catch (_: Exception) { throw VdnsException("Invalid SSH URI") }
+        val host = uri.host?.removeSurrounding("[", "]") ?: throw VdnsException("Invalid SSH host")
+        val login = uri.rawUserInfo.orEmpty()
+        fun decode(s: String) = java.net.URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
+        val user = decode(login.substringBefore(':'))
+        val password = decode(login.substringAfter(':', ""))
+        val port = if (uri.port == -1) 22 else uri.port
+        if (user.isBlank() || password.isBlank() || port !in 1..65535 || uri.rawAuthority.endsWith(':') ||
+            user.any { it.isISOControl() } || password.any { it.isISOControl() }) {
+            throw VdnsException("SSH links require a username, password, host and valid port (default 22).")
+        }
+        return Profile(name = uri.fragment.orEmpty().ifBlank { host }, protocol = Protocol.SSH,
+            server = host, port = port, username = user, password = password, security = "none")
+    }
+
     // ------------------------------------------------------------------ VLESS
 
-    private fun parseVless(link: String, meta: SlowDnsMeta): Profile {
+    private fun parseVless(link: String, meta: SlowDnsMeta, editing: Boolean): Profile {
         val uri = Uri.parse(link)
+        val mux = Profile.parseOptionalBoolean(uri.getQueryParameter("multiplex") ?: uri.getQueryParameter("mux"))
+            ?: if (editing) null else false
         val uuid = uri.userInfo?.trim().orEmpty()
         if (!UUID_REGEX.matches(uuid)) throw VdnsException("invalid or missing VLESS UUID")
         val host = uri.host?.trim().orEmpty()
@@ -210,7 +239,7 @@ object LinkImporter {
                 tlsFingerprint = fingerprint,
                 alpn = alpn,
                 allowInsecure = allowInsecure,
-                multiplex = false,
+                multiplex = mux,
                 dnsDomain = meta.nameserver.ifBlank { meta.host },
                 publicKey = meta.publicKey.lowercase(Locale.ROOT),
                 resolverMode = ResolverMode.AUTO,
@@ -235,7 +264,7 @@ object LinkImporter {
             tlsFingerprint = fingerprint,
             alpn = alpn,
             allowInsecure = allowInsecure,
-            multiplex = false,
+            multiplex = mux,
             remark = "Imported link"
         )
     }
@@ -244,7 +273,7 @@ object LinkImporter {
 
     private fun parseTrojan(link: String, meta: SlowDnsMeta): Profile {
         val uri = Uri.parse(link)
-        val password = uri.userInfo?.trim().orEmpty()
+        val password = uri.userInfo.orEmpty()
         if (password.isBlank()) throw VdnsException("missing Trojan password")
         val host = uri.host?.trim().orEmpty()
         if (host.isBlank()) throw VdnsException("missing server address")
@@ -258,6 +287,13 @@ object LinkImporter {
         if (network != "ws" && network != "tcp") {
             throw VdnsException("unsupported Trojan transport '$network' (supported: ws, tcp)")
         }
+        val fingerprint = Profile.normalizeTlsFingerprint(uri.getQueryParameter("fp")?.ifBlank { null }
+            ?: uri.getQueryParameter("fingerprint"))
+        val alpn = Profile.normalizeAlpn(uri.getQueryParameter("alpn"))
+        val allowInsecure = parseBoolFlag(uri.getQueryParameter("allowInsecure")
+            ?: uri.getQueryParameter("allow_insecure") ?: uri.getQueryParameter("insecure"))
+        if (!Profile.tlsFingerprintSupported(fingerprint)) throw VdnsException("unsupported Trojan fingerprint")
+        if (!Profile.alpnSupported(alpn)) throw VdnsException("unsupported Trojan ALPN")
         val sni = uri.getQueryParameter("sni")?.trim().orEmpty()
         val wsHost = uri.getQueryParameter("host")?.trim().orEmpty()
         val path = uri.getQueryParameter("path")?.trim().orEmpty()
@@ -278,6 +314,7 @@ object LinkImporter {
                 server = meta.host.ifBlank { meta.nameserver },
                 port = port,
                 password = password,
+                tlsFingerprint = fingerprint, alpn = alpn, allowInsecure = allowInsecure,
                 security = security,
                 sni = effectiveSni,
                 wsPath = wsPath,
@@ -297,6 +334,7 @@ object LinkImporter {
             server = host,
             port = port,
             password = password,
+            tlsFingerprint = fingerprint, alpn = alpn, allowInsecure = allowInsecure,
             security = security,
             sni = effectiveSni,
             wsPath = wsPath,
@@ -307,7 +345,7 @@ object LinkImporter {
 
     // ------------------------------------------------------------------ VMESS
 
-    private fun parseVmess(link: String, meta: SlowDnsMeta): Profile {
+    private fun parseVmess(link: String, meta: SlowDnsMeta, editing: Boolean): Profile {
         val encoded = link.substringAfter("://").substringBefore('#').trim()
         val decoded = try {
             val bytes = try {
@@ -324,6 +362,8 @@ object LinkImporter {
         } catch (_: Throwable) {
             throw VdnsException("invalid vmess:// JSON payload")
         }
+        val mux = Profile.parseOptionalBoolean(json.opt("multiplex") ?: json.opt("mux"))
+            ?: if (editing) null else false
         val host = json.optString("add").trim()
         if (host.isBlank()) throw VdnsException("missing server address")
         val port = json.optString("port").trim().toIntOrNull()?.takeIf { it in 1..65535 }
@@ -342,7 +382,8 @@ object LinkImporter {
         val security = json.optString("scy", json.optString("security", "auto")).trim().lowercase(Locale.ROOT)
             .ifBlank { "auto" }
         if (security !in VMESS_SECURITY) throw VdnsException("unsupported VMess security '$security'")
-        val alterId = json.optString("aid", "0").trim().toIntOrNull() ?: json.optInt("aid", 0)
+        val alterId = json.optString("aid", json.optString("alterId", "0")).trim().ifBlank { "0" }.toIntOrNull()
+            ?: throw VdnsException("invalid VMess Alter ID")
         if (alterId !in 0..65535) throw VdnsException("invalid alterId $alterId")
         val name = json.optString("ps", "").trim()
         val fingerprint = Profile.normalizeTlsFingerprint(
@@ -383,7 +424,7 @@ object LinkImporter {
                 tlsFingerprint = fingerprint,
                 alpn = alpn,
                 allowInsecure = allowInsecure,
-                multiplex = false,
+                multiplex = mux,
                 dnsDomain = meta.nameserver.ifBlank { meta.host },
                 publicKey = meta.publicKey.lowercase(Locale.ROOT),
                 resolverMode = ResolverMode.AUTO,
@@ -408,7 +449,7 @@ object LinkImporter {
             tlsFingerprint = fingerprint,
             alpn = alpn,
             allowInsecure = allowInsecure,
-            multiplex = false,
+            multiplex = mux,
             remark = "Imported link"
         )
     }

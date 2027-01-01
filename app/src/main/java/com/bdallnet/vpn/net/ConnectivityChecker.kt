@@ -171,28 +171,57 @@ object ConnectivityChecker {
         dnsProbe: (Long) -> DnsCheck,
         overallTimeoutMs: Long = 20_000,
         probes: Int = 3,
+        dnsAttempts: Int = 3,
         isCancelled: () -> Boolean = { false }
     ): Result {
         val result = check(connector, overallTimeoutMs, probes, isCancelled)
         if (!result.online || isCancelled()) return result
-        val dns = try {
-            dnsProbe(dnsTimeoutMs.coerceAtLeast(1_500L))
-        } catch (t: Throwable) {
-            DnsCheck(false, "DNS verification error: ${t.message ?: t.javaClass.simpleName}")
+        var lastDns = DnsCheck(false, "DNS verification was not attempted")
+        val attempts = (dnsAttempts.coerceIn(1, 4))
+        // DNS verification gets its own budget after the HTTP/TCP check (the
+        // previous single-attempt path gave it the full dnsTimeoutMs too). Up
+        // to two full attempts fit; fast failures may retry a third time. A
+        // transient failure no longer tears down an otherwise working tunnel.
+        val dnsDeadline = System.currentTimeMillis() +
+            dnsTimeoutMs.coerceAtLeast(1_500L) * 2
+        for (attempt in 0 until attempts) {
+            if (isCancelled()) {
+                return Result(
+                    online = false,
+                    detail = "Connectivity check cancelled",
+                    attempts = result.attempts
+                )
+            }
+            val remaining = dnsDeadline - System.currentTimeMillis()
+            if (remaining < 500L) break
+            val timeout = minOf(dnsTimeoutMs.coerceAtLeast(1_500L), remaining)
+            lastDns = try {
+                dnsProbe(timeout)
+            } catch (t: Throwable) {
+                DnsCheck(false, "DNS verification error: ${t.message ?: t.javaClass.simpleName}")
+            }
+            if (isCancelled()) {
+                return Result(
+                    online = false,
+                    detail = "Connectivity check cancelled",
+                    attempts = result.attempts
+                )
+            }
+            if (lastDns.ok) return result
+            if (attempt + 1 < attempts) {
+                try {
+                    Thread.sleep(150L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
         }
-        if (isCancelled()) {
-            return Result(
-                online = false,
-                detail = "Connectivity check cancelled",
-                attempts = result.attempts
-            )
-        }
-        if (dns.ok) return result
         return Result(
             online = false,
             latencyMs = result.latencyMs,
-            detail = "DNS resolution failed through tunnel — ${dns.detail}",
-            attempts = result.attempts + dns.detail
+            detail = "DNS resolution failed through tunnel — ${lastDns.detail}",
+            attempts = result.attempts + lastDns.detail
         )
     }
 
@@ -205,7 +234,8 @@ object ConnectivityChecker {
         connector: ProxyConnector,
         overallTimeoutMs: Long = 20_000,
         probes: Int = 3,
-        isCancelled: () -> Boolean = { false }
+        isCancelled: () -> Boolean = { false },
+        perEndpointTimeoutMs: Long = PER_ENDPOINT_TIMEOUT_MS
     ): Result {
         val started = System.currentTimeMillis()
         val deadline = started + overallTimeoutMs.coerceAtLeast(2_000)
@@ -216,7 +246,7 @@ object ConnectivityChecker {
             }
             val remaining = deadline - System.currentTimeMillis()
             if (remaining < 500) break
-            val attemptTimeout = minOf(PER_ENDPOINT_TIMEOUT_MS, remaining).coerceAtLeast(500)
+            val attemptTimeout = minOf(perEndpointTimeoutMs, remaining).coerceAtLeast(500)
             val attempt = runAttempt(connector, endpoint, attemptTimeout, isCancelled)
             if (isCancelled()) {
                 return Result(false, detail = "Connectivity check cancelled", attempts = attempts)
@@ -232,7 +262,7 @@ object ConnectivityChecker {
                 while (totalProbes < probes.coerceIn(1, 3) && !isCancelled()) {
                     val left = deadline - System.currentTimeMillis()
                     if (left < 1_500L) break
-                    val extraTimeout = minOf(PER_ENDPOINT_TIMEOUT_MS, left - 200L)
+                    val extraTimeout = minOf(perEndpointTimeoutMs, left - 200L)
                         .coerceAtLeast(500L)
                     val extra = runAttempt(connector, endpoint, extraTimeout, isCancelled)
                     totalProbes++

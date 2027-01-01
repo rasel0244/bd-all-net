@@ -120,6 +120,11 @@ dependencies {
 
     implementation("com.hierynomus:sshj:0.38.0")
     implementation("org.slf4j:slf4j-nop:1.7.36")
+
+    // Pure JVM cache-policy tests run offline using the JUnit jars bundled
+    // with the Gradle distribution (no new network dependency).
+    val gradleLib = File(gradle.gradleHomeDir, "lib")
+    testImplementation(files(File(gradleLib, "junit-4.13.2.jar"), File(gradleLib, "hamcrest-core-1.3.jar")))
 }
 
 val verifyReleaseSigning = tasks.register("verifyReleaseSigning") {

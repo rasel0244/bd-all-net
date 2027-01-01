@@ -22,7 +22,9 @@ import com.bdallnet.vpn.R
 import com.bdallnet.vpn.core.DnsttRunner
 import com.bdallnet.vpn.core.SlowDnsProbe
 import com.bdallnet.vpn.core.SmartDnsResolver
+import com.bdallnet.vpn.core.XrayConfigBuilder
 import com.bdallnet.vpn.core.XrayRunner
+import com.bdallnet.vpn.data.DiagnosticLog
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.data.ProfileRepository
 import com.bdallnet.vpn.data.UsageRepository
@@ -62,8 +64,6 @@ class BdVpnService : VpnService() {
         private const val FAST_RECHECK_MS = ReconnectPolicy.FAST_RECHECK_MS
         private const val STRUCTURAL_CHECK_INTERVAL_MS =
             ReconnectPolicy.STRUCTURAL_CHECK_INTERVAL_MS
-        private const val INITIAL_VERIFY_TIMEOUT_STANDARD_MS = 20_000L
-        private const val INITIAL_VERIFY_TIMEOUT_SLOWDNS_MS = 40_000L
         /** Consecutive failed probes required before the tunnel is restarted. */
         private const val VERIFY_FAILURES_BEFORE_RECONNECT =
             ReconnectPolicy.VERIFY_FAILURES_BEFORE_RECONNECT
@@ -74,7 +74,36 @@ class BdVpnService : VpnService() {
         private const val MAX_AUTO_RECONNECT = ReconnectPolicy.MAX_AUTO_RECONNECT
         private const val NETWORK_RECONNECT_COOLDOWN_MS = 12_000L
         private const val DNS_TIMEOUT_STANDARD_MS = 6_000L
-        private const val DNS_TIMEOUT_SLOWDNS_MS = 12_000L
+        private const val DNS_TIMEOUT_SLOWDNS_MS = 28_000L
+        /** Fresh SlowDNS client + Xray + real data-path preflight attempts before giving up. */
+        private const val SLOWDNS_BRIDGE_ATTEMPTS = 3
+        /**
+         * Extra transport-preflight passes allowed while the DNS bridge client
+         * is still alive. Xray dials several loopback streams at startup while
+         * the DNS tunnel can only carry one exchange at a time, so a burst of
+         * EOF dial errors must not discard a live client and re-pay the whole
+         * resolver probe.
+         */
+        private const val SLOWDNS_TRANSPORT_RECOVERIES = 2
+        private const val SLOWDNS_TRANSPORT_RETRY_DELAY_MS = 700L
+        private const val SLOWDNS_XRAY_PREFLIGHT_TIMEOUT_MS = 10_000L
+        /** First bounded wait for a real SlowDNS inner DNS answer before CONNECTED. */
+        private const val INITIAL_SLOWDNS_INNER_DNS_MS = 2_500L
+        /**
+         * Follow-up SlowDNS inner DNS rounds. A real answer through the tunnel
+         * measured 350-720 ms and cold discovery of a working resolver needs up
+         * to ~7 s, so a single 2.5 s look is too short to distinguish "slow"
+         * from "broken". CONNECTED is only published once one of these rounds
+         * returns a real DNS answer for the probe name.
+         */
+        private const val SLOWDNS_INNER_DNS_ROUNDS = 3
+        private const val SLOWDNS_INNER_DNS_RETRY_MS = 8_000L
+        private const val SLOWDNS_INNER_DNS_TOTAL_MS = 24_000L
+        /** Alternate real hostname so a cached negative answer cannot mask a dead resolver. */
+        private const val SLOWDNS_INNER_DNS_PROBE_DOMAIN = "www.google.com"
+        /** Lightweight real ping through the established tunnel for the home UI. */
+        private const val PING_INTERVAL_MS = 5_000L
+        private const val PING_TIMEOUT_MS = 4_000L
 
         fun connect(context: Context, profileId: String) {
             val intent = Intent(context, BdVpnService::class.java).apply {
@@ -106,15 +135,18 @@ class BdVpnService : VpnService() {
     private class ConnectSession(
         val id: Long,
         val profile: Profile,
-        val autoReconnect: Boolean
+        val autoReconnect: Boolean,
+        val tapElapsedMs: Long = SystemClock.elapsedRealtime()
     ) {
         val token = CancellationSignal()
         private val lock = Any()
 
         @Volatile var cancelled = false
         @Volatile var worker: Thread? = null
-        /** Cleared once the data path is started so initial verification is not killed as a connect timeout. */
-        @Volatile var watchdogArmed = true
+        var watchdog: Runnable? = null
+        val failureHandled = java.util.concurrent.atomic.AtomicBoolean()
+        var verifiedTransport: ConnectivityChecker.Result? = null
+        var verifiedAtMs = 0L
         /** Set by the watchdog so a cancelled connect is reported as a timeout. */
         @Volatile var failureMessage: String? = null
 
@@ -211,11 +243,19 @@ class BdVpnService : VpnService() {
             }
         }
 
+        fun detachXray(r: XrayRunner) {
+            synchronized(lock) { if (xray === r) xray = null }
+        }
+
         fun attachDnstt(r: DnsttRunner): Boolean = synchronized(lock) {
             if (cancelled) false else {
                 dnstt = r
                 true
             }
+        }
+
+        fun detachDnstt(r: DnsttRunner) {
+            synchronized(lock) { if (dnstt === r) dnstt = null }
         }
 
         fun attachSmartDns(r: SmartDnsResolver): Boolean = synchronized(lock) {
@@ -247,8 +287,15 @@ class BdVpnService : VpnService() {
             domain: String = "connectivitycheck.gstatic.com"
         ): Tun2Socks.DnsVerification {
             val current = synchronized(lock) { if (cancelled) null else stack }
-                ?: return Tun2Socks.DnsVerification(false, "Tunnel data path is not available")
-            return current.verifyDns(timeoutMs = timeoutMs, domain = domain)
+                ?: return Tun2Socks.DnsVerification(false, "Tunnel data path is not available").also {
+                    DiagnosticLog.stage("DNS_FAILED", it.detail)
+                }
+            val result = current.verifyDns(timeoutMs = timeoutMs, domain = domain)
+            DiagnosticLog.stage(
+                if (result.ok) "DNS_OK" else "DNS_FAILED",
+                result.detail
+            )
+            return result
         }
 
         /**
@@ -266,7 +313,33 @@ class BdVpnService : VpnService() {
             null
         }
 
-        fun teardownAndWait(joinTimeoutMs: Long = WORKER_JOIN_TIMEOUT_MS) {
+        fun watchExits(callback: () -> Unit) = synchronized(lock) {
+            if (!cancelled) {
+                stack?.onLoopExit = callback
+                xray?.watchExit(callback)
+                dnstt?.watchExit(callback)
+            }
+        }
+
+        @Volatile var hcNetwork: android.net.Network? = null
+
+        fun hcNetworkIsStale(network: android.net.Network?): Boolean = synchronized(lock) {
+            if (cancelled) return false
+            profile.hcMode && hcNetwork != null && hcNetwork != network
+        }
+
+        private val teardownLock = Any()
+        private var teardownStarted = false
+        fun teardownAndWait(reason: String, joinTimeoutMs: Long = WORKER_JOIN_TIMEOUT_MS) {
+            synchronized(teardownLock) {
+                if (teardownStarted) return
+                teardownStarted = true
+                runCatching { DiagnosticLog.stage("SESSION_TEARDOWN", "session=$id reason=$reason") }
+                releaseResources(joinTimeoutMs)
+            }
+        }
+
+        private fun releaseResources(joinTimeoutMs: Long) {
             cancel()
             val resources: Resources = synchronized(lock) {
                 val snapshot = Resources(connector, stack, tun, xray, dnstt, smartDns, ticker, verifier)
@@ -283,6 +356,7 @@ class BdVpnService : VpnService() {
             runCatching { resources.ticker?.interrupt() }
             runCatching { resources.verifier?.interrupt() }
             // Close active sockets/channels first so blocked readers return.
+            resources.stack?.let { runCatching { it.beginStop() } }
             resources.connector?.let { runCatching { it.close() } }
             if (resources.stack != null) {
                 // Tun2Socks.stop() closes the VPN ParcelFileDescriptor itself.
@@ -316,6 +390,13 @@ class BdVpnService : VpnService() {
     private val uploadBytes = AtomicLong(0)
     private val downloadBytes = AtomicLong(0)
     @Volatile private var xrayMultiplexDisabledKey: String? = null
+    /**
+     * Profile key that already had its one SlowDNS inner-DNS retry. Kept on the
+     * service (not the session) so one profile cannot spend the whole
+     * reconnect budget rebuilding a tunnel whose DNS leg never answers; a
+     * successful connection or a manual connect clears it.
+     */
+    @Volatile private var slowDnsDnsRetriedKey: String? = null
     private val stateLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -366,13 +447,36 @@ class BdVpnService : VpnService() {
      * state instead of burning retry attempts. If an automatic reconnect was
      * waiting for connectivity, a returning network starts it immediately.
      */
+    private fun trackHcNetwork(s: ConnectSession, resolved: SlowDnsProbe.Resolved) {
+        val network = resolved.hcNetwork ?: return
+        s.hcNetwork = network
+        if (network != SlowDnsProbe.selectedNetwork()) {
+            scheduleAutoReconnect(s.profile, "HC network changed after discovery", true, true, s)
+            throw ConnectionCancelledException()
+        }
+    }
+
     private fun onResolverNetworkChanged(reason: String) {
         val hasUnderlying = SlowDnsProbe.hasUnderlyingNetwork(this)
+        val selectedNetwork = SlowDnsProbe.selectedNetwork()
+        val current: ConnectSession? = synchronized(stateLock) { session }
+        val currentProfile = current?.profile
+        if (currentProfile?.hcMode == true &&
+            current.hcNetworkIsStale(selectedNetwork)
+        ) {
+            scheduleAutoReconnect(
+                currentProfile,
+                "HC SlowDNS underlying network changed; replacing the bound UDP socket",
+                expectedSession = current,
+                allowConnecting = true,
+                immediate = true
+            )
+            return
+        }
         if (hasUnderlying) {
             if (resumeAwaitingNetwork(reason)) return
             if (resumeScheduledReconnect(reason)) return
         }
-        val current: ConnectSession? = synchronized(stateLock) { session }
         val profile = current?.profile ?: return
         // Both first-class SlowDNS profiles and Xray profiles tunneled through
         // SlowDNS depend on the automatically detected resolver.
@@ -383,13 +487,16 @@ class BdVpnService : VpnService() {
         val now = System.currentTimeMillis()
         when (phase) {
             VpnPhase.CONNECTING -> {
-                if (autoResolver && hasUnderlying &&
+                // HC resolution already restarts on epoch changes, and a changed
+                // bound Network is handled above. Do not restart on metadata alone.
+                if (!profile.hcMode && autoResolver && hasUnderlying &&
                     claimNetworkReconnect(now, NETWORK_RECONNECT_COOLDOWN_MS)
                 ) {
                     LogStore.info("SlowDNS: $reason — retrying automatic resolver detection")
                     scheduleAutoReconnect(
                         profile,
                         "SlowDNS: mobile network changed; re-detecting DNS resolver",
+                        expectedSession = current,
                         allowConnecting = true,
                         immediate = true
                     )
@@ -585,6 +692,10 @@ class BdVpnService : VpnService() {
                     else -> profile.name
                 }
                 startVpnForeground(buildNotification(title, text))
+                // A user-initiated connect is a fresh start: let this profile
+                // use its one SlowDNS inner-DNS retry again instead of
+                // inheriting the decision from a previous session.
+                slowDnsDnsRetriedKey = null
                 requestConnect(profile)
                 // START_STICKY lets Android recreate the VPN foreground service
                 // if the process is killed in the background; the persisted
@@ -760,6 +871,15 @@ class BdVpnService : VpnService() {
         }
     }
 
+    /** Record a connect stage in Logs/diagnostics only (never debug text on Home). */
+    private fun recordConnectStage(s: ConnectSession, stage: String, detail: String = "") {
+        val elapsed = (SystemClock.elapsedRealtime() - s.tapElapsedMs).coerceAtLeast(0L)
+        DiagnosticLog.stage(
+            "CONNECT_STAGE",
+            "stage=$stage elapsedMs=$elapsed" + if (detail.isBlank()) "" else " detail=$detail"
+        )
+    }
+
     /** Must be called with stateLock held. */
     private fun startSessionLocked(profile: Profile, auto: Boolean = false) {
         if (auto) {
@@ -789,6 +909,7 @@ class BdVpnService : VpnService() {
             VpnStatus.resetReconnectState()
         }
         val newSession = ConnectSession(id, profile, auto)
+        recordConnectStage(newSession, "TAP", "profile=${profile.name} protocol=${profile.protocol.label}")
         clearResolverState()
         resetConnectivityState()
         session = newSession
@@ -805,7 +926,9 @@ class BdVpnService : VpnService() {
         } else {
             CONNECT_TIMEOUT_STANDARD_MS
         }
-        mainHandler.postDelayed({ onConnectTimeout(newSession, timeoutMs) }, timeoutMs)
+        val watchdog = Runnable { onConnectTimeout(newSession, timeoutMs) }
+        newSession.watchdog = watchdog
+        mainHandler.postDelayed(watchdog, timeoutMs)
         val worker = Thread({ runConnect(newSession) }, "vpn-connect-$id").apply { isDaemon = true }
         newSession.worker = worker
         worker.start()
@@ -823,7 +946,7 @@ class BdVpnService : VpnService() {
         var notify = false
         synchronized(stateLock) {
             if (session === s && VpnStatus.phase.value == VpnPhase.CONNECTING &&
-                s.watchdogArmed && !s.cancelled && s.failureMessage == null
+                !s.failureHandled.get() && !s.cancelled && s.failureMessage == null
             ) {
                 s.failureMessage = "Connection timed out after ${timeoutMs / 1000}s"
                 notify = true
@@ -836,14 +959,31 @@ class BdVpnService : VpnService() {
         // that work off the main thread so a connect timeout can never turn
         // into an ANR while the worker unwinds.
         Thread({
-            s.token.cancel()
-            if (s.worker !== Thread.currentThread()) runCatching { s.worker?.interrupt() }
+            failConnect(s, message)
         }, "vpn-timeout-cancel").apply { isDaemon = true }.start()
     }
 
     private fun runConnect(s: ConnectSession) {
         val profile = s.profile
         try {
+            val uuidSha = runCatching {
+                java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(profile.uuid.trim().lowercase().toByteArray())
+                    .joinToString("") { "%02x".format(it) }.take(16)
+            }.getOrDefault("none")
+            val pubkeySha = runCatching {
+                java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(profile.publicKey.trim().lowercase().toByteArray())
+                    .joinToString("") { "%02x".format(it) }.take(16)
+            }.getOrDefault("none")
+            DiagnosticLog.stage(
+                "PROFILE_SELECTED",
+                "name=\"${profile.name}\" protocol=${profile.protocol.label} " +
+                    "server=${profile.server} port=${profile.port} security=${profile.security} " +
+                    "wsPath=${profile.wsPath} uuidSha256=$uuidSha pubkeySha256=$pubkeySha " +
+                    "expiresAt=${profile.expiresAt} daysLeftLocal=${profile.daysRemaining()} " +
+                    "expirySource=local-profile-metadata"
+            )
             val built = establishConnector(s, profile)
             if (!s.attachConnector(built)) {
                 runCatching { built.close() }
@@ -851,106 +991,181 @@ class BdVpnService : VpnService() {
             }
             s.token.throwIfCancelled()
 
-            val iface = establishInterface()
-                ?: throw IllegalStateException("Android did not grant the VPN interface")
-            if (!s.attachTun(iface)) {
-                runCatching { iface.close() }
-                throw ConnectionCancelledException()
+            val slowDnsTunnel = profile.usesDnstt || profile.protocol == Protocol.SLOWDNS
+            val slowDnsUdpDns = profile.usesDnstt && profile.protocol.usesXray
+            val cellularHc = SlowDnsProbe.isCellular(s.hcNetwork)
+            val dnsCacheScope = "${profile.id}|${profile.server.trim().lowercase()}|" +
+                "${profile.protocol.label}|${if (slowDnsTunnel) profile.dnsDomain.trim().lowercase() else ""}" +
+                (if (cellularHc) "|cellular" else "")
+            // Only an explicitly configured resolver is an inner candidate.
+            // VpnStatus.resolver belongs to the outer SlowDNS carrier.
+            val serverResolver = profile.resolver.trim().takeIf {
+                slowDnsUdpDns && profile.resolverMode == ResolverMode.MANUAL &&
+                    it.isNotBlank() && !it.equals("auto", ignoreCase = true)
+            }
+            val dnsTimeout = if (slowDnsTunnel) DNS_TIMEOUT_SLOWDNS_MS else DNS_TIMEOUT_STANDARD_MS
+            val earlySmartDns = if (slowDnsUdpDns) createAndAttachSmartDns(s, slowDnsTunnel) else null
+            val fingerprint = earlySmartDns?.currentFingerprint()
+            fun startDataPath(): Tun2Socks {
+                s.token.throwIfCancelled()
+                val tunStarted = SystemClock.elapsedRealtime()
+                val iface = establishInterface(s.hcNetwork.takeIf { cellularHc })
+                    ?: throw IllegalStateException("Android did not grant the VPN interface")
+                if (!s.attachTun(iface)) {
+                    runCatching { iface.close() }
+                    throw ConnectionCancelledException()
+                }
+                if (slowDnsUdpDns) recordConnectStage(s, "TUN_ESTABLISHED",
+                    "durationMs=${SystemClock.elapsedRealtime() - tunStarted}")
+                val smartDns = earlySmartDns ?: createAndAttachSmartDns(s, slowDnsTunnel)
+                val stack = Tun2Socks(
+                    iface, MTU, built,
+                    {
+                        uploadBytes.addAndGet(it)
+                        UsageRepository.addTraffic(0L, it)
+                    },
+                    {
+                        downloadBytes.addAndGet(it)
+                        UsageRepository.addTraffic(it, 0L)
+                    },
+                    { LogStore.info(it) },
+                    dnsTimeoutMs = dnsTimeout,
+                    smartDns = smartDns,
+                    slowDnsUdpDns = slowDnsUdpDns,
+                    cellularHc = cellularHc,
+                    dnsCacheScope = dnsCacheScope,
+                    appContext = applicationContext,
+                    slowDnsRttMs = if (slowDnsUdpDns) DnsttRunner.lastBridgeRttMs else 0L,
+                    serverProvidedResolver = serverResolver
+                )
+                if (!s.attachStack(stack)) {
+                    runCatching { stack.stop() }
+                    throw ConnectionCancelledException()
+                }
+                s.token.throwIfCancelled()
+                stack.start()
+                return stack
             }
 
-            val slowDnsTunnel = profile.usesDnstt || profile.protocol == Protocol.SLOWDNS
-            // Smart Auto DNS benchmarks ordinary tunnel DNS per underlying
-            // mobile/Wi-Fi network in the background. It never changes the
-            // SlowDNS tunnel endpoint or server-side nameserver, so the
-            // SlowDNS resolver display remains owned by SlowDnsProbe.
-            val smartDns = SmartDnsResolver(
-                applicationContext,
-                { LogStore.info(it) }
-            ) { selection ->
-                if (!slowDnsTunnel) {
-                    if (selection == null) {
-                        VpnStatus.resolver.value = ""
-                        VpnStatus.resolverSource.value = ""
-                    } else {
-                        VpnStatus.resolver.value = selection.address
-                        VpnStatus.resolverSource.value =
-                            "Smart Auto DNS · ${selection.group} · ${selection.medianMs} ms"
-                    }
-                }
-            }
-            if (!s.attachSmartDns(smartDns)) {
-                runCatching { smartDns.close() }
-                throw ConnectionCancelledException()
-            }
-            if (!slowDnsTunnel) {
-                smartDns.preferredSelection(false)?.let { selection ->
-                    VpnStatus.resolver.value = selection.address
-                    VpnStatus.resolverSource.value =
-                        "Smart Auto DNS · ${selection.group} · ${selection.medianMs} ms"
-                }
-            }
-            val dataPath = Tun2Socks(
-                iface,
-                MTU,
-                built,
-                {
-                    uploadBytes.addAndGet(it)
-                    UsageRepository.addTraffic(0L, it)
-                },
-                {
-                    downloadBytes.addAndGet(it)
-                    UsageRepository.addTraffic(it, 0L)
-                },
-                { LogStore.info(it) },
-                dnsTimeoutMs = if (slowDnsTunnel) {
-                    DNS_TIMEOUT_SLOWDNS_MS
-                } else {
-                    DNS_TIMEOUT_STANDARD_MS
-                },
-                smartDns = smartDns
-            )
-            if (!s.attachStack(dataPath)) {
-                runCatching { dataPath.stop() }
-                throw ConnectionCancelledException()
-            }
-            s.token.throwIfCancelled()
-            dataPath.start()
-            s.watchdogArmed = false
+            // Other transports still verify through their running TUN as in bridgefix8.
+            val runningStack = if (slowDnsUdpDns) null else startDataPath()
 
             // Do not publish CONNECTED until the tunnel has carried a real
             // HTTP request end-to-end. This is the same connector user traffic
             // uses, so a server that accepts SOCKS but cannot reach the
             // internet is reported as a failure instead of a false CONNECTED.
             VpnStatus.connectivity.value = ConnectivityState.CHECKING
-            val initialTimeout = if (profile.usesDnstt || profile.protocol == Protocol.SLOWDNS) {
-                INITIAL_VERIFY_TIMEOUT_SLOWDNS_MS
+            val preliminary: ConnectivityChecker.Result = if (slowDnsUdpDns) {
+                check(s.verifiedTransport?.online == true && built is Socks5Connector) {
+                    "Missing SlowDNS Xray payload preflight"
+                }
+                val initialDnsMs = if (cellularHc) SLOWDNS_INNER_DNS_RETRY_MS else INITIAL_SLOWDNS_INNER_DNS_MS
+                val verification = PreTunDns(s.token, built) { transport ->
+                    DnsForwarder(
+                        opener = transport::openTcp, log = { LogStore.info(it) }, timeoutMs = dnsTimeout,
+                        smartDns = earlySmartDns, slowDnsUdpMode = true, udpQuery = transport::queryUdp,
+                        cacheScope = dnsCacheScope, slowDnsRttMs = DnsttRunner.lastBridgeRttMs,
+                        serverResolver = serverResolver, context = applicationContext, cellularHc = cellularHc
+                    )
+                }
+                val started = SystemClock.elapsedRealtime()
+                var dnsStarted = started
+                var round = 1
+                var best = "none yet"
+                val dns = verification.verify(initialDnsMs, onCached = { result ->
+                    recordConnectStage(s, "DNS_PRE_TUN_VERIFY",
+                        "result=${when { result == null -> "no-cache"; result.ok -> "pass"; else -> "fail" }} " +
+                            "durationMs=${SystemClock.elapsedRealtime() - started} ${result?.detail.orEmpty()}")
+                }) { forwarder ->
+                    dnsStarted = SystemClock.elapsedRealtime()
+                    var answer = forwarder.probe("1.1.1.1", timeoutMs = initialDnsMs)
+                    while (!answer.ok && round < SLOWDNS_INNER_DNS_ROUNDS) {
+                        s.token.throwIfCancelled()
+                        val waited = SystemClock.elapsedRealtime() - dnsStarted
+                        if (waited >= SLOWDNS_INNER_DNS_TOTAL_MS) break
+                        best = forwarder.currentSelectionSummary()
+                        LogStore.warn(
+                            "SlowDNS inner DNS still resolving after $waited ms " +
+                                "(${answer.detail}); retrying with a full discovery budget " +
+                                "(best-known resolver: $best)"
+                        )
+                        DiagnosticLog.stage("DNS_PENDING",
+                            "waitedMs=$waited round=$round/${SLOWDNS_INNER_DNS_ROUNDS} " +
+                                "detail=${answer.detail} best=${best.take(80)}")
+                        recordConnectStage(s, "DNS_PENDING", "waitedMs=$waited best=${best.take(60)}")
+                        answer = forwarder.probe("1.1.1.1", domain = SLOWDNS_INNER_DNS_PROBE_DOMAIN,
+                            timeoutMs = minOf(SLOWDNS_INNER_DNS_RETRY_MS, SLOWDNS_INNER_DNS_TOTAL_MS - waited))
+                        round++
+                    }
+                    best = forwarder.currentSelectionSummary()
+                    answer
+                }
+                s.token.throwIfCancelled()
+                if (s.cancelled) throw ConnectionCancelledException()
+                if (dns.ok) {
+                    recordConnectStage(
+                        s,
+                        "DNS_SELECTED",
+                        "resolver=${dns.resolver.ifBlank { "unknown" }} " +
+                            "protocol=${dns.protocol.ifBlank { "unknown" }} " +
+                            "queryMs=${dns.latencyMs} round=$round"
+                    )
+                    ConnectivityChecker.Result(
+                        online = true,
+                        detail = dns.detail,
+                        latencyMs = dns.latencyMs
+                    )
+                } else {
+                    // No tunnel DNS answer after a real, bounded attempt. The
+                    // tunnel cannot carry app traffic without a resolver, so
+                    // this attempt is a failure: the caller falls back to the
+                    // next transport candidate / bridge attempt / fresh
+                    // resolver discovery instead of showing a green CONNECTED
+                    // the user cannot use.
+                    val waited = SystemClock.elapsedRealtime() - dnsStarted
+                    LogStore.warn(
+                        "SlowDNS inner DNS did not answer after ${waited} ms across " +
+                            "$round round(s) (${dns.detail}); treating this transport as " +
+                            "unusable (best-known resolver: $best)"
+                    )
+                    DiagnosticLog.stage(
+                        "DNS_UNRESOLVED",
+                        "waitedMs=$waited rounds=$round detail=${dns.detail} " +
+                            "best=${best.take(80)} note=connected-not-published"
+                    )
+                    recordConnectStage(
+                        s,
+                        "DNS_UNRESOLVED",
+                        "waitedMs=$waited rounds=$round best=${best.take(60)}"
+                    )
+                    ConnectivityChecker.Result(
+                        online = false,
+                        detail = "inner DNS did not resolve through this tunnel after " +
+                            "$waited ms across $round round(s): ${dns.detail} " +
+                            "(best-known resolver: ${best.ifBlank { "none yet" }})",
+                        latencyMs = 0L,
+                        statusCode = 0
+                    )
+                }
             } else {
-                INITIAL_VERIFY_TIMEOUT_STANDARD_MS
-            }
-            val dnsTimeout = if (slowDnsTunnel) {
-                DNS_TIMEOUT_SLOWDNS_MS
-            } else {
-                DNS_TIMEOUT_STANDARD_MS
-            }
-            val initial = ConnectivityChecker.checkTunnel(
-                connector = built,
-                dnsTimeoutMs = dnsTimeout,
-                dnsProbe = { timeout ->
-                    val dns = dataPath.verifyDns(timeoutMs = timeout)
-                    ConnectivityChecker.DnsCheck(dns.ok, dns.detail)
-                },
-                overallTimeoutMs = initialTimeout,
-                probes = 1
-            ) {
-                s.cancelled || session !== s || VpnStatus.phase.value != VpnPhase.CONNECTING
+                checkDns(s, dnsTimeout)
             }
             s.token.throwIfCancelled()
             if (s.cancelled) throw ConnectionCancelledException()
+            val initial = if (preliminary.online) {
+                val recent = s.verifiedTransport?.takeIf {
+                    slowDnsUdpDns && SystemClock.elapsedRealtime() - s.verifiedAtMs < VERIFY_INTERVAL_MS
+                }
+                recent?.copy(detail = "${recent.detail}; ${preliminary.detail}")
+                    ?: checkPayload(s, built, preliminary)
+            } else preliminary
+            s.token.throwIfCancelled()
             if (!initial.online) {
                 VpnStatus.connectivity.value = ConnectivityState.OFFLINE
                 VpnStatus.connectivityDetail.value = initial.detail
                 LogStore.warn("Tunnel started but internet verification failed: ${initial.detail}")
-                if ((profile.protocol == Protocol.VLESS || profile.protocol == Protocol.VMESS) &&
+                if (!slowDnsUdpDns &&
+                    (profile.protocol == Protocol.VLESS || profile.protocol == Protocol.VMESS) &&
                     useXrayMultiplex(profile)
                 ) {
                     xrayMultiplexDisabledKey = profileKey(profile)
@@ -958,8 +1173,32 @@ class BdVpnService : VpnService() {
                     if (scheduleAutoReconnect(
                             profile,
                             "Internet verification failed — retrying without Xray multiplex",
-                            allowConnecting = true,
+                            allowConnecting = true, expectedSession = s,
                             immediate = true
+                        )
+                    ) {
+                        return
+                    }
+                }
+                // A SlowDNS session whose inner DNS never answered is retried
+                // once with a fresh resolver discovery instead of failing the
+                // whole server. A partial preflight is insufficient.
+                if (slowDnsUdpDns && slowDnsDnsRetriedKey != profileKey(profile)) {
+                    slowDnsDnsRetriedKey = profileKey(profile)
+                    DiagnosticLog.stage(
+                        "SLOWDNS_DNS_RETRY",
+                        "reason=verification-failed note=full-resolver-discovery"
+                    )
+                    LogStore.warn(
+                        "SlowDNS verification failed; re-detecting the resolver and " +
+                            "rebuilding the tunnel once before reporting a failure"
+                    )
+                    if (scheduleAutoReconnect(
+                            profile,
+                            "SlowDNS verification failed — re-detecting resolver",
+                            allowConnecting = true,
+                            immediate = true,
+                            expectedSession = s
                         )
                     ) {
                         return
@@ -968,29 +1207,38 @@ class BdVpnService : VpnService() {
                 throw IllegalStateException("No internet response through the tunnel: ${initial.detail}")
             }
 
+            check(!s.hcNetworkIsStale(SlowDnsProbe.selectedNetwork())) { "HC network changed during verification" }
+            check(earlySmartDns?.currentFingerprint() == fingerprint) { "Network changed during DNS verification" }
+            val dataPath = runningStack ?: startDataPath()
+            s.token.throwIfCancelled()
+            dataPath.allowAppTraffic()
             if (!dataPath.isHealthy() || s.cancelled) {
                 throw IllegalStateException("Tunnel data path stopped before traffic could flow")
             }
-            VpnStatus.connectivity.value = ConnectivityState.ONLINE
-            VpnStatus.connectivityDetail.value = initial.detail
-            VpnStatus.connectivityLatencyMs.value = initial.latencyMs
-            VpnStatus.connectivityJitterMs.value = initial.jitterMs
-            VpnStatus.connectivityProbeLossPct.value = initial.probeLossPct
-            VpnStatus.connectivityProbes.value = initial.probes
-            synchronized(stateLock) {
-                if (session === s) autoReconnectAttempts = 0
-            }
-            VpnStatus.resetReconnectState()
-            releaseRecoveryWakeLock()
+            DiagnosticLog.stage(
+                "TUNNEL_VERIFIED",
+                "protocol=${profile.protocol.label} slowdns=${profile.usesDnstt || profile.protocol == Protocol.SLOWDNS} " +
+                    "detail=${initial.detail}"
+            )
 
             var established = false
             var tickerThread: Thread? = null
             var verifierThread: Thread? = null
             synchronized(stateLock) {
-                if (session === s && !s.cancelled) {
+                if (session === s && !s.cancelled && s.failureMessage == null &&
+                    VpnStatus.phase.value == VpnPhase.CONNECTING) {
                     val tickerCandidate = buildTicker(s)
                     val verifierCandidate = buildVerifier(s, built)
-                    if (s.attachTicker(tickerCandidate) && s.attachVerifier(verifierCandidate)) {
+                    if (s.tunnelFailureReason() == null && s.attachTicker(tickerCandidate) && s.attachVerifier(verifierCandidate)) {
+                        s.watchdog?.let { mainHandler.removeCallbacks(it) }
+                        s.watchdog = null
+                        VpnStatus.connectivity.value = ConnectivityState.ONLINE
+                        VpnStatus.connectivityDetail.value = initial.detail
+                        VpnStatus.connectivityLatencyMs.value = initial.latencyMs
+                        VpnStatus.connectivityJitterMs.value = initial.jitterMs
+                        VpnStatus.connectivityProbeLossPct.value = initial.probeLossPct
+                        VpnStatus.connectivityProbes.value = initial.probes
+                        VpnStatus.resetReconnectState()
                         VpnStatus.sessionStart.value = System.currentTimeMillis()
                         VpnStatus.connectedAtElapsedMs.value = SystemClock.elapsedRealtime()
                         VpnStatus.phase.value = VpnPhase.CONNECTED
@@ -1006,6 +1254,29 @@ class BdVpnService : VpnService() {
             if (!established) {
                 throw ConnectionCancelledException()
             }
+            // The verifier can be blocked on a DNS or TLS read. Native exit and
+            // TUN loop termination must not wait behind that work. Recheck after
+            // registration to cover a death during the CONNECTED transition.
+            val onExit = {
+                val observed = SystemClock.elapsedRealtime()
+                val tunnelFailure = s.tunnelFailureReason()
+                if (tunnelFailure != null && scheduleAutoReconnect(
+                        s.profile, tunnelFailure, immediate = true, expectedSession = s
+                    )) {
+                    DiagnosticLog.stage("TUNNEL_EXIT", "session=${s.id} observedElapsedMs=$observed reason=$tunnelFailure")
+                }
+            }
+            s.watchExits(onExit)
+            if (s.tunnelFailureReason() != null) { onExit(); return }
+            runCatching { dataPath.allowSmartBenchmark() }
+            // This profile proved a working end-to-end session: give it back
+            // its one-shot SlowDNS DNS retry for any future reconnect.
+            if (slowDnsDnsRetriedKey == profileKey(profile)) slowDnsDnsRetriedKey = null
+            recordConnectStage(
+                s,
+                "CONNECTED",
+                "resolver=${initial.detail.take(80)}"
+            )
             tickerThread?.start()
             verifierThread?.start()
             synchronized(stateLock) {
@@ -1023,12 +1294,12 @@ class BdVpnService : VpnService() {
                 }
             }
         } catch (c: ConnectionCancelledException) {
-            val timeoutMessage = s.failureMessage
-            if (timeoutMessage != null) {
-                failConnect(s, timeoutMessage)
-            } else {
-                LogStore.info("Connection attempt cancelled")
+            val orphaned = synchronized(stateLock) {
+                session === s && !s.cancelled && !autoReconnectTriggered &&
+                    VpnStatus.phase.value == VpnPhase.CONNECTING
             }
+            if (orphaned) failConnect(s, s.failureMessage ?: "Connection interrupted during setup")
+            else LogStore.info("Connection attempt cancelled")
         } catch (t: Throwable) {
             val timeoutMessage = s.failureMessage
             if (timeoutMessage != null) {
@@ -1045,10 +1316,15 @@ class BdVpnService : VpnService() {
 
     /** Tear down a failed attempt and report it; only the active session can update UI. */
     private fun failConnect(s: ConnectSession, message: String) {
+        if (!s.failureHandled.compareAndSet(false, true)) return
+        synchronized(stateLock) {
+            s.watchdog?.let { mainHandler.removeCallbacks(it) }
+            s.watchdog = null
+        }
         LogStore.error("Connection failed: $message")
         // Keep session attached while cleaning up so a concurrent DISCONNECT
         // waits for the teardown to actually finish.
-        runCatching { s.teardownAndWait(joinTimeoutMs = 0) }
+        runCatching { s.teardownAndWait("connect-failed", joinTimeoutMs = 0) }
         val hasNetwork = SlowDnsProbe.hasUnderlyingNetwork(this)
         var releaseWake = false
         var stopService = false
@@ -1205,7 +1481,8 @@ class BdVpnService : VpnService() {
         profile: Profile,
         reason: String,
         allowConnecting: Boolean = false,
-        immediate: Boolean = false
+        immediate: Boolean = false,
+        expectedSession: ConnectSession? = null
     ): Boolean {
         var attempt = 0
         var delay = 0L
@@ -1217,7 +1494,7 @@ class BdVpnService : VpnService() {
             if (destroyed || manualDisconnectRequested || !desired) return false
             val phase = VpnStatus.phase.value
             val allowed = phase == VpnPhase.CONNECTED || (allowConnecting && phase == VpnPhase.CONNECTING)
-            if (session == null || !allowed) return false
+            if (session == null || !allowed || (expectedSession != null && session !== expectedSession)) return false
             // One automatic reconnect at a time: a second verifier/network
             // failure arriving during teardown must not consume another
             // attempt or restart the session twice.
@@ -1234,7 +1511,9 @@ class BdVpnService : VpnService() {
                 autoReconnectTriggered = true
                 generation = reconnectGeneration
                 attempt = ReconnectPolicy.nextAttemptNumber(autoReconnectAttempts)
-                delay = if (immediate || !hasNetwork) 0L else autoReconnectBackoff(attempt)
+                // A flapping core must respect the retry streak even if every
+                // exit event requests immediate recovery.
+                delay = if (!hasNetwork || (immediate && attempt == 1)) 0L else autoReconnectBackoff(attempt)
                 VpnStatus.reconnecting.value = true
                 VpnStatus.reconnectAttempt.value = attempt
                 VpnStatus.reconnectMaxAttempts.value = MAX_AUTO_RECONNECT
@@ -1278,6 +1557,10 @@ class BdVpnService : VpnService() {
     }
 
     private fun establishConnector(s: ConnectSession, profile: Profile): ProxyConnector {
+        require(!profile.slowDnsOn || profile.usesDnstt) { "SlowDNS requires Nameserver and Public Key" }
+        require(!profile.protocol.usesSsh || (profile.protocol == Protocol.SLOWDNS) == profile.slowDnsOn) {
+            "Inconsistent SSH transport settings"
+        }
         return when {
             profile.protocol == Protocol.SSH -> {
                 LogStore.info("SSH: authenticating as ${profile.username}")
@@ -1286,7 +1569,9 @@ class BdVpnService : VpnService() {
                     profile.port,
                     profile.username,
                     profile.password,
-                    s.token
+                    s.token, profile.sshPayload.takeIf { profile.sshOptions.payloadEnabled }.orEmpty(),
+                    profile.sshProxy.takeIf { profile.proxyOn }.orEmpty(),
+                    profile.sshOptions.username, profile.sshOptions.password
                 )
                 if (s.token.isCancelled) {
                     runCatching { client.close() }
@@ -1300,27 +1585,82 @@ class BdVpnService : VpnService() {
                     "SlowDNS: checking resolver (${profile.resolverMode.label}) " +
                         "and DNS type (${profile.dnsType.label}) with real probes"
                 )
-                val resolved = SlowDnsProbe.resolveForConnect(this, profile, s.token)
+                // A cached resolver is only trusted after one real bridge
+                // probe. If that probe finds no tunnel reply, the cached
+                // selection is disqualified and a fresh carrier-first
+                // discovery runs. Reporting the failure straight to the user
+                // (what this path used to do) ended the connect with no
+                // attempt to find a working resolver, even when another
+                // resolver reached the same server.
+                var preferCached = true
+                var resolved = SlowDnsProbe.resolveForConnect(this, profile, s.token, preferCached)
+                var live: DnsttRunner? = null
+                while (true) {
+                    s.token.throwIfCancelled()
+                    VpnStatus.resolver.value = resolved.resolver
+                    VpnStatus.resolverSource.value = resolved.resolverSource.label
+                    LogStore.info(
+                        "SlowDNS: selected resolver ${resolved.resolver} " +
+                            "[${resolved.resolverSource.label}" +
+                            (if (resolved.networkLabel.isNotBlank()) ", network ${resolved.networkLabel}" else "") +
+                            "], DNS type ${resolved.dnsType.label} MTU ${resolved.mtu} (${resolved.detail})"
+                    )
+                    trackHcNetwork(s, resolved)
+                    val runner = DnsttRunner(this)
+                    if (!s.attachDnstt(runner)) throw ConnectionCancelledException()
+                    try {
+                        val localPort = runner.start(
+                            profile,
+                            resolved.resolver,
+                            resolved.dnsType,
+                            resolved.mtu,
+                            resolved.hcNetwork
+                        )
+                        s.token.throwIfCancelled()
+                        LogStore.info(
+                            "SlowDNS: DNS tunnel is up on ${runner.localEndpoint}; " +
+                                "verifying bridge before starting SSH"
+                        )
+                        // A single loopback EOF is retried/confirmed before
+                        // the client process is thrown away: the tunnel is
+                        // single-stream and can close a sibling connection
+                        // while the bridge is still alive.
+                        if (!runner.awaitBridgeReadyNow(resolved.fromCache)) {
+                            throw IllegalStateException(
+                                "SlowDNS bridge on 127.0.0.1:$localPort did not carry a real tunnel probe"
+                            )
+                        }
+                        live = runner
+                    } catch (t: Throwable) {
+                        runCatching { runner.stop() }
+                        s.detachDnstt(runner)
+                        if (t is ConnectionCancelledException) throw t
+                        if (resolved.fromCache) {
+                            LogStore.warn(
+                                "SlowDNS: cached resolver ${resolved.resolver} did not carry a " +
+                                    "real tunnel probe; running full discovery and retrying"
+                            )
+                            DiagnosticLog.stage(
+                                "SLOWDNS_FAST_CACHE_FALLBACK",
+                                "reason=live-bridge-validation-failed; next=full-discovery"
+                            )
+                            preferCached = false
+                            resolved = SlowDnsProbe.resolveForConnect(this, profile, s.token, false)
+                            continue
+                        }
+                        throw t
+                    }
+                    break
+                }
                 s.token.throwIfCancelled()
-                VpnStatus.resolver.value = resolved.resolver
-                VpnStatus.resolverSource.value = resolved.resolverSource.label
+                val port = live?.localPort ?: 0
                 LogStore.info(
-                    "SlowDNS: selected resolver ${resolved.resolver} " +
-                        "[${resolved.resolverSource.label}" +
-                        (if (resolved.networkLabel.isNotBlank()) ", network ${resolved.networkLabel}" else "") +
-                        "], DNS type ${resolved.dnsType.label} (${resolved.detail})"
-                )
-                val runner = DnsttRunner(this)
-                if (!s.attachDnstt(runner)) throw ConnectionCancelledException()
-                val localPort = runner.start(profile, resolved.resolver, resolved.dnsType)
-                s.token.throwIfCancelled()
-                LogStore.info(
-                    "SlowDNS: DNS tunnel is up on ${runner.localEndpoint}; " +
+                    "SlowDNS: DNS tunnel is up on 127.0.0.1:$port; " +
                         "starting SSH over the DNS tunnel"
                 )
                 val client = SshConnector.connect(
                     "127.0.0.1",
-                    localPort,
+                    port,
                     profile.username,
                     profile.password,
                     s.token
@@ -1337,7 +1677,15 @@ class BdVpnService : VpnService() {
                     "SlowDNS: checking resolver (${profile.resolverMode.label}) " +
                         "and DNS type (${profile.dnsType.label}) with real probes"
                 )
-                val resolved = SlowDnsProbe.resolveForConnect(this, profile, s.token)
+                var preferFastCache = !(profile.hcMode && SlowDnsProbe.isCellular(SlowDnsProbe.selectedNetwork()) &&
+                    slowDnsDnsRetriedKey == profileKey(profile))
+                for (resolutionPass in 1..2) {
+                val resolved = SlowDnsProbe.resolveForConnect(
+                    this,
+                    profile,
+                    s.token,
+                    preferCached = preferFastCache
+                )
                 s.token.throwIfCancelled()
                 VpnStatus.resolver.value = resolved.resolver
                 VpnStatus.resolverSource.value = resolved.resolverSource.label
@@ -1345,26 +1693,289 @@ class BdVpnService : VpnService() {
                     "SlowDNS: selected resolver ${resolved.resolver} " +
                         "[${resolved.resolverSource.label}" +
                         (if (resolved.networkLabel.isNotBlank()) ", network ${resolved.networkLabel}" else "") +
-                        "], DNS type ${resolved.dnsType.label} (${resolved.detail})"
+                        "], DNS type ${resolved.dnsType.label}, MTU ${resolved.mtu} (${resolved.detail})"
                 )
-                val tunnel = DnsttRunner(this)
-                if (!s.attachDnstt(tunnel)) throw ConnectionCancelledException()
-                val localPort = tunnel.start(profile, resolved.resolver, resolved.dnsType)
-                s.token.throwIfCancelled()
-                LogStore.info(
-                    "SlowDNS: DNS tunnel is up on ${tunnel.localEndpoint}; " +
-                        "starting ${profile.protocol.label} through it"
+                // A cached resolver gets one real bridge validation pass (its
+                // widened budget and confirm step live in DnsttRunner); if it
+                // fails, immediately run full carrier-first discovery instead
+                // of repeating stale resolver timeouts for ~40 s.
+                val attempts = if (resolved.fromCache) 1 else SLOWDNS_BRIDGE_ATTEMPTS
+                var lastFailure = "SlowDNS bridge did not become ready"
+                for (attempt in 1..attempts) {
+                    s.token.throwIfCancelled()
+                    if (s.cancelled) throw ConnectionCancelledException()
+                    var tunnel: DnsttRunner? = null
+                    var runner: XrayRunner? = null
+                    var connector: Socks5Connector? = null
+                    try {
+                        trackHcNetwork(s, resolved)
+                        tunnel = DnsttRunner(this)
+                        if (!s.attachDnstt(tunnel)) throw ConnectionCancelledException()
+                        val localPort = tunnel.start(
+                            profile,
+                            resolved.resolver,
+                            resolved.dnsType,
+                            resolved.mtu,
+                            resolved.hcNetwork
+                        )
+                        s.token.throwIfCancelled()
+                        LogStore.info(
+                            "SlowDNS: local listener on ${tunnel.localEndpoint}; " +
+                                "probing bridge (attempt $attempt/$attempts)"
+                        )
+                        if (!tunnel.awaitBridgeReadyNow(resolved.fromCache)) {
+                            throw IllegalStateException(
+                                "SlowDNS bridge on 127.0.0.1:$localPort failed a real tunnel probe"
+                            )
+                        }
+                        recordConnectStage(
+                            s,
+                            "SLOWDNS_READY",
+                            "resolver=${resolved.resolver} type=${resolved.dnsType.label} " +
+                                "mtu=${resolved.mtu} bridgeRttMs=${DnsttRunner.lastBridgeRttMs}"
+                        )
+                        s.token.throwIfCancelled()
+                        LogStore.info(
+                            "SlowDNS: bridge verified on ${tunnel.localEndpoint}; " +
+                                "starting ${profile.protocol.label} through it"
+                        )
+                        val transports = slowDnsTransportCandidates(profile)
+                        var transportFailure: String? = null
+                        // Xray opens several streams at once when it starts, and
+                        // the DNS tunnel carries them one DNS exchange at a time.
+                        // The diagnostic log recorded bursts of
+                        // "failed to dial 127.0.0.1:10086 > EOF" (32-40 within a
+                        // single second) while the HC client process was still
+                        // alive, which previously threw away a working client
+                        // and re-paid the whole resolver probe. Confirm the
+                        // bridge once and retry the same transport list before
+                        // declaring this bridge attempt dead.
+                        var transportRecoveries = 0
+                        while (true) {
+                            for ((tIndex, candidate) in transports.withIndex()) {
+                                s.token.throwIfCancelled()
+                                if (s.cancelled) throw ConnectionCancelledException()
+                                val tp = candidate.first
+                                val selectionReason = candidate.second
+                                val transportLabel = if (tp.wsPath.isNotBlank()) "ws" else "tcp"
+                                DiagnosticLog.stage(
+                                    "TRANSPORT_CANDIDATE",
+                                    "attempt=$attempt/$attempts candidate=${tIndex + 1}/${transports.size} " +
+                                        "transport=$transportLabel port=${tp.port} security=${tp.security} " +
+                                        "wsPath=${tp.wsPath} reason=$selectionReason " +
+                                        "bridgeLocalPort=$localPort bridgeReady=true"
+                                )
+                                var localRunner: XrayRunner? = null
+                                var localConnector: Socks5Connector? = null
+                                try {
+                                    localRunner = XrayRunner(this)
+                                    if (!s.attachXray(localRunner)) throw ConnectionCancelledException()
+                                    val socksPort = localRunner.start(
+                                        tp,
+                                        endpointHost = "127.0.0.1",
+                                        endpointPort = localPort,
+                                        multiplex = useXrayMultiplex(tp)
+                                    )
+                                    s.token.throwIfCancelled()
+                                    val activeConnector = Socks5Connector(
+                                        "127.0.0.1",
+                                        socksPort,
+                                        SLOWDNS_XRAY_PREFLIGHT_TIMEOUT_MS.toInt(),
+                                        bridgeGate = tunnel.bridgeGate
+                                    )
+                                    localConnector = activeConnector
+                                    // A SOCKS CONNECT reply alone only proves the
+                                    // local SOCKS inbound accepted the request.
+                                    // Send a real HTTP request through VLESS and
+                                    // require a real response so a stalled WS/TLS
+                                    // handshake fails here and triggers the same-
+                                    // account transport fallback below.
+                                    val started = System.currentTimeMillis()
+                                    val probeResult = checkPayload(
+                                        s, activeConnector, ConnectivityChecker.Result(true, detail = transportLabel)
+                                    )
+                                    if (!probeResult.online) {
+                                        throw IllegalStateException(
+                                            "data-path preflight failed after " +
+                                                "${System.currentTimeMillis() - started} ms: " +
+                                                probeResult.detail
+                                        )
+                                    }
+                                    s.token.throwIfCancelled()
+                                    runner = localRunner
+                                    connector = activeConnector
+                                    s.verifiedTransport = probeResult
+                                    s.verifiedAtMs = SystemClock.elapsedRealtime()
+                                    localRunner = null
+                                    localConnector = null
+                                    DiagnosticLog.stage(
+                                        "TRANSPORT_SELECTED",
+                                        "attempt=$attempt/$attempts transport=$transportLabel " +
+                                            "port=${tp.port} security=${tp.security} wsPath=${tp.wsPath} " +
+                                            "selection=$selectionReason elapsedMs=${probeResult.latencyMs} " +
+                                            "proof=${probeResult.detail}"
+                                    )
+                                    val preflightMs = System.currentTimeMillis() - started
+                                    DiagnosticLog.stage(
+                                        "XRAY_PAYLOAD_VERIFIED",
+                                        "protocol=${tp.protocol.label} attempt=$attempt/$attempts " +
+                                            "transport=$transportLabel port=${tp.port} " +
+                                            "security=${tp.security} " +
+                                            "elapsedMs=${SystemClock.elapsedRealtime() - s.tapElapsedMs} " +
+                                            "preflightMs=$preflightMs " +
+                                            "localSocksPort=$socksPort localSlowDnsPort=$localPort " +
+                                            "proof=${probeResult.detail}"
+                                    )
+                                    recordConnectStage(
+                                        s,
+                                        "XRAY_PAYLOAD_VERIFIED",
+                                        "transport=$transportLabel/${tp.port} preflightMs=$preflightMs " +
+                                            "proof=HTTPS-body"
+                                    )
+                                    LogStore.info(
+                                        "SlowDNS: ${tp.protocol.label} data path verified on " +
+                                            "$transportLabel/${tp.port} attempt $attempt/$attempts " +
+                                            "(${System.currentTimeMillis() - started} ms)"
+                                    )
+                                    return activeConnector
+                                } catch (c: ConnectionCancelledException) {
+                                    runCatching { localConnector?.close() }
+                                    localRunner?.let { r ->
+                                        runCatching { r.stop() }
+                                        s.detachXray(r)
+                                    }
+                                    throw c
+                                } catch (t: Throwable) {
+                                    runCatching { localConnector?.close() }
+                                    localRunner?.let { r ->
+                                        runCatching { r.stop() }
+                                        s.detachXray(r)
+                                    }
+                                    if (s.cancelled || s.token.isCancelled) {
+                                        throw ConnectionCancelledException()
+                                    }
+                                    transportFailure = t.message ?: t.javaClass.simpleName
+                                    LogStore.warn(
+                                        "SlowDNS: ${profile.protocol.label} $transportLabel/${tp.port} " +
+                                            "preflight failed on attempt $attempt/$attempts: $transportFailure"
+                                    )
+                                    DiagnosticLog.stage(
+                                        "TRANSPORT_PREFLIGHT_FAILED",
+                                        "attempt=$attempt/$attempts transport=$transportLabel " +
+                                            "port=${tp.port} security=${tp.security} " +
+                                            "reason=$transportFailure"
+                                    )
+                                }
+                            }
+                            // A live client process is not a live tunnel. Ask the
+                            // client to carry a fresh probe stream and read a
+                            // banner from it: only that proves resolver -> tunnel
+                            // -> demux -> sshd round-tripped. Reusing a bridge
+                            // that fails this check is what produced the repeated
+                            // "failed to dial 127.0.0.1:10086 > EOF" storms.
+                            val bridgeStillCarries = tunnel.isAlive() &&
+                                tunnel.awaitBridgeReadyNow(fromCache = false)
+                            if (transportRecoveries < SLOWDNS_TRANSPORT_RECOVERIES &&
+                                !s.cancelled && !s.token.isCancelled &&
+                                bridgeStillCarries
+                            ) {
+                                transportRecoveries++
+                                DiagnosticLog.stage(
+                                    "SLOWDNS_TRANSPORT_RETRY",
+                                    "attempt=$attempt/$attempts recovery=$transportRecoveries/" +
+                                        SLOWDNS_TRANSPORT_RECOVERIES +
+                                        " reason=${transportFailure ?: "unknown"} " +
+                                        "bridgeAlive=true verified=bidirectional"
+                                )
+                                LogStore.warn(
+                                    "SlowDNS: transport preflight failed ($transportFailure) but the " +
+                                        "bridge is still alive; retrying the transport list " +
+                                        "($transportRecoveries/$SLOWDNS_TRANSPORT_RECOVERIES)"
+                                )
+                                Thread.sleep(SLOWDNS_TRANSPORT_RETRY_DELAY_MS * transportRecoveries)
+                                continue
+                            }
+                            // Report why the bridge was abandoned so a failed
+                            // attempt is never mistaken for a Xray-only fault.
+                            if (!bridgeStillCarries) {
+                                DiagnosticLog.stage(
+                                    "SLOWDNS_BRIDGE_ABANDONED",
+                                    "attempt=$attempt/$attempts reason=probe-found-no-tunnel-reply " +
+                                        "clientPid=${tunnel.currentPid()} processAlive=${tunnel.isAlive()} " +
+                                        "lastOutput=${tunnel.lastClientOutput().take(120)}"
+                                )
+                                LogStore.warn(
+                                    "SlowDNS: bridge on 127.0.0.1:$localPort no longer carries a " +
+                                        "probe stream; restarting the client"
+                                )
+                            }
+                            throw IllegalStateException(
+                                "no SlowDNS transport passed data-path preflight (" +
+                                    (transportFailure ?: "unknown") + ")" +
+                                    if (bridgeStillCarries) "" else " and the bridge stopped carrying traffic"
+                            )
+                        } // end transport recovery loop
+                    } catch (c: ConnectionCancelledException) {
+                        connector?.close()
+                        runner?.let { r ->
+                            runCatching { r.stop() }
+                            s.detachXray(r)
+                        }
+                        tunnel?.let { r ->
+                            runCatching { r.stop() }
+                            s.detachDnstt(r)
+                        }
+                        throw c
+                    } catch (t: Throwable) {
+                        connector?.close()
+                        runner?.let { r ->
+                            runCatching { r.stop() }
+                            s.detachXray(r)
+                        }
+                        tunnel?.let { r ->
+                            runCatching { r.stop() }
+                            s.detachDnstt(r)
+                        }
+                        if (s.cancelled || s.token.isCancelled) throw ConnectionCancelledException()
+                        lastFailure = t.message ?: t.javaClass.simpleName
+                        LogStore.warn(
+                            "SlowDNS: ${profile.protocol.label} attempt $attempt/$attempts " +
+                                "failed: $lastFailure"
+                        )
+                        DiagnosticLog.stage(
+                            "SLOWDNS_XRAY_ATTEMPT_FAILED",
+                            "attempt=$attempt/$attempts reason=$lastFailure"
+                        )
+                        if (attempt < attempts) {
+                            val backoff = 500L * attempt
+                            try {
+                                Thread.sleep(backoff)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                throw ConnectionCancelledException()
+                            }
+                        }
+                    }
+                }
+                if (resolved.fromCache && resolutionPass == 1) {
+                    LogStore.warn(
+                        "SlowDNS: fast cached resolver/type failed live bridge validation; " +
+                            "running full discovery and retrying"
+                    )
+                    DiagnosticLog.stage(
+                        "SLOWDNS_FAST_CACHE_FALLBACK",
+                        "reason=live-bridge-validation-failed; next=full-discovery"
+                    )
+                    preferFastCache = false
+                    continue
+                }
+                throw IllegalStateException(
+                    "SlowDNS ${profile.protocol.label} failed after $attempts attempts: $lastFailure"
                 )
-                val runner = XrayRunner(this)
-                if (!s.attachXray(runner)) throw ConnectionCancelledException()
-                val socksPort = runner.start(
-                    profile,
-                    endpointHost = "127.0.0.1",
-                    endpointPort = localPort,
-                    multiplex = useXrayMultiplex(profile)
+                }
+                throw IllegalStateException(
+                    "SlowDNS ${profile.protocol.label} failed after full discovery retry"
                 )
-                s.token.throwIfCancelled()
-                Socks5Connector("127.0.0.1", socksPort)
             }
             else -> {
                 val runner = XrayRunner(this)
@@ -1425,6 +2036,7 @@ class BdVpnService : VpnService() {
             var consecutiveFailures = 0
             var firstFailureAt = 0L
             var nextProbeAt = SystemClock.elapsedRealtime() + VERIFY_INTERVAL_MS
+            var nextPingAt = SystemClock.elapsedRealtime() + PING_INTERVAL_MS
             var fastModeUntil = 0L
             var waitingForNetworkLogged = false
             try {
@@ -1452,6 +2064,7 @@ class BdVpnService : VpnService() {
                             VpnStatus.connectivityJitterMs.value = 0
                             VpnStatus.connectivityProbeLossPct.value = 0
                             VpnStatus.connectivityProbes.value = 0
+                            VpnStatus.tunnelPingMs.value = 0L
                             continue
                         }
                         // Give a new/handoff route a brief settle window then
@@ -1470,7 +2083,6 @@ class BdVpnService : VpnService() {
                         fastModeUntil = SystemClock.elapsedRealtime() + 60_000L
                         nextProbeAt = SystemClock.elapsedRealtime()
                         waitingForNetworkLogged = false
-                        continue
                     }
                     val tunnelFailure = s.tunnelFailureReason()
                     if (tunnelFailure != null) {
@@ -1481,11 +2093,14 @@ class BdVpnService : VpnService() {
                         VpnStatus.connectivityJitterMs.value = 0
                         VpnStatus.connectivityProbeLossPct.value = 0
                         VpnStatus.connectivityProbes.value = 0
-                        scheduleAutoReconnect(s.profile, tunnelFailure, immediate = true)
+                        VpnStatus.tunnelPingMs.value = 0L
+                        scheduleAutoReconnect(s.profile, tunnelFailure, immediate = true, expectedSession = s)
                         break
                     }
                     val now = SystemClock.elapsedRealtime()
-                    if (now < nextProbeAt) continue
+                    val fullProbeDue = now >= nextProbeAt
+                    val pingDue = now >= nextPingAt
+                    if (!fullProbeDue && !pingDue) continue
                     if (!SlowDnsProbe.hasUnderlyingNetwork(this@BdVpnService)) {
                         // Do not spend retry attempts while Android reports no
                         // underlying network; the network callback wakes us.
@@ -1503,10 +2118,29 @@ class BdVpnService : VpnService() {
                         VpnStatus.connectivityJitterMs.value = 0
                         VpnStatus.connectivityProbeLossPct.value = 0
                         VpnStatus.connectivityProbes.value = 0
+                        VpnStatus.tunnelPingMs.value = 0L
                         nextProbeAt = now + FAST_RECHECK_MS
                         continue
                     }
                     waitingForNetworkLogged = false
+                    if (!fullProbeDue) {
+                        // Lightweight real HTTP ping through the same tunnel
+                        // connector; updates only the measured Ping value.
+                        val ping = ConnectivityChecker.check(
+                            connector = connector,
+                            overallTimeoutMs = PING_TIMEOUT_MS,
+                            probes = 1,
+                            isCancelled = {
+                                s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED
+                            }
+                        )
+                        if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
+                        if (ping.online) {
+                            VpnStatus.tunnelPingMs.value = ping.latencyMs
+                        }
+                        nextPingAt = SystemClock.elapsedRealtime() + PING_INTERVAL_MS
+                        continue
+                    }
                     val fastMode = now < fastModeUntil
                     val probeTimeout = if (fastMode) FAST_VERIFY_TIMEOUT_MS else VERIFY_TIMEOUT_MS
                     val previousState = VpnStatus.connectivity.value
@@ -1525,18 +2159,21 @@ class BdVpnService : VpnService() {
                     } else {
                         DNS_TIMEOUT_STANDARD_MS
                     }
-                    val result = ConnectivityChecker.checkTunnel(
-                        connector = connector,
-                        dnsTimeoutMs = dnsTimeout,
-                        dnsProbe = { timeout ->
-                            val dns = s.verifyDns(timeoutMs = timeout)
-                            ConnectivityChecker.DnsCheck(dns.ok, dns.detail)
-                        },
-                        overallTimeoutMs = probeTimeout
-                    ) {
-                        s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED
-                    }
+                    val checked = checkDns(s, minOf(dnsTimeout, probeTimeout))
                     if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
+                    val result = checkPayload(s, connector, checked)
+                    if (s.cancelled || VpnStatus.phase.value != VpnPhase.CONNECTED) break
+                    if (!checked.online && result.statusCode == 200) {
+                        // HTTPS via remote resolution still works. Keep active streams
+                        // alive while the local forwarder searches for another resolver.
+                        consecutiveFailures = 0
+                        firstFailureAt = 0L
+                        VpnStatus.connectivity.value = ConnectivityState.CHECKING
+                        VpnStatus.connectivityDetail.value = "Tunnel active; DNS recovery pending"
+                        DiagnosticLog.stage("DNS_RECOVERY", "session=${s.id} HTTPS verified; retaining tunnel")
+                        nextProbeAt = SystemClock.elapsedRealtime() + VERIFY_INTERVAL_MS
+                        continue
+                    }
                     if (result.online) {
                         val hadFailures = consecutiveFailures > 0
                         consecutiveFailures = 0
@@ -1548,6 +2185,7 @@ class BdVpnService : VpnService() {
                         VpnStatus.connectivityJitterMs.value = result.jitterMs
                         VpnStatus.connectivityProbeLossPct.value = result.probeLossPct
                         VpnStatus.connectivityProbes.value = result.probes
+                        VpnStatus.tunnelPingMs.value = result.latencyMs
                         synchronized(stateLock) {
                             if (session === s) autoReconnectAttempts = 0
                         }
@@ -1562,6 +2200,7 @@ class BdVpnService : VpnService() {
                             updateNotification("Connected", "${s.profile.name} • ${result.latencyMs} ms")
                         }
                         nextProbeAt = SystemClock.elapsedRealtime() + VERIFY_INTERVAL_MS
+                        nextPingAt = SystemClock.elapsedRealtime() + PING_INTERVAL_MS
                     } else {
                         val failNow = SystemClock.elapsedRealtime()
                         if (consecutiveFailures == 0) firstFailureAt = failNow
@@ -1590,6 +2229,7 @@ class BdVpnService : VpnService() {
                             VpnStatus.connectivityJitterMs.value = 0
                             VpnStatus.connectivityProbeLossPct.value = 0
                             VpnStatus.connectivityProbes.value = 0
+                            VpnStatus.tunnelPingMs.value = 0L
                             var muxFallback = false
                             if ((s.profile.protocol == Protocol.VLESS ||
                                     s.profile.protocol == Protocol.VMESS) &&
@@ -1609,7 +2249,7 @@ class BdVpnService : VpnService() {
                             val reconnectReason = if (!SlowDnsProbe.hasUnderlyingNetwork(this@BdVpnService)) {
                                 "No underlying network"
                             } else reason
-                            if (scheduleAutoReconnect(s.profile, reconnectReason, immediate = networkEvent)) {
+                            if (scheduleAutoReconnect(s.profile, reconnectReason, immediate = networkEvent, expectedSession = s)) {
                                 break
                             }
                             // Another reconnect is already in progress; keep
@@ -1643,21 +2283,131 @@ class BdVpnService : VpnService() {
     private fun profileKey(profile: Profile): String =
         "${profile.id}|${profile.server}|${profile.port}"
 
+    private fun createAndAttachSmartDns(
+        s: ConnectSession,
+        slowDnsTunnel: Boolean
+    ): SmartDnsResolver {
+        val smartDns = SmartDnsResolver(
+            applicationContext,
+            { LogStore.info(it) }
+        ) { selection ->
+            if (!slowDnsTunnel) {
+                if (selection == null) {
+                    VpnStatus.resolver.value = ""
+                    VpnStatus.resolverSource.value = ""
+                } else {
+                    VpnStatus.resolver.value = selection.address
+                    VpnStatus.resolverSource.value =
+                        "Smart Auto DNS · ${selection.group} · ${selection.medianMs} ms"
+                }
+            }
+        }
+        if (!s.attachSmartDns(smartDns)) {
+            runCatching { smartDns.close() }
+            throw ConnectionCancelledException()
+        }
+        if (!slowDnsTunnel) {
+            smartDns.preferredSelection(false)?.let { selection ->
+                VpnStatus.resolver.value = selection.address
+                VpnStatus.resolverSource.value =
+                    "Smart Auto DNS · ${selection.group} · ${selection.medianMs} ms"
+            }
+        }
+        return smartDns
+    }
+
     /**
      * Xray 26.12 multiplex is enabled for VLESS/VMess only after real
      * measurements showed lower repeated-request latency and higher parallel
      * throughput. A server that rejects mux triggers the verifier fallback,
      * which disables it for that profile/server and reconnects.
      */
+    /**
+     * Ordered transport candidates for SlowDNS+Xray. The account credentials
+     * are unchanged; only port/security fields are changed so TLS and non-TLS
+     * settings are never mixed. WS TLS 443 is preferred, then same-account WS
+     * non-TLS 80 when the first preflight fails while the bridge is ready.
+     */
+    private fun slowDnsTransportCandidates(profile: Profile): List<Pair<Profile, String>> {
+        if (profile.wsPath.isBlank()) return listOf(profile to "primary")
+        val tls443 = if (profile.security.equals("tls", true)) {
+            profile.copy(port = 443)
+        } else {
+            profile.copy(
+                port = 443,
+                security = "tls",
+                sni = profile.sni.trim().ifBlank { profile.server.trim() },
+                tlsFingerprint = "",
+                alpn = "",
+                allowInsecure = false
+            )
+        }
+        val nonTls80 = profile.copy(
+            port = 80,
+            security = "none",
+            sni = "",
+            tlsFingerprint = "",
+            alpn = "",
+            allowInsecure = false
+        )
+        val result = ArrayList<Pair<Profile, String>>(2)
+        val seen = HashSet<Profile>()
+        if (seen.add(tls443)) result += tls443 to "ws-tls-443-first"
+        if (seen.add(nonTls80)) result += nonTls80 to "ws-nontls-80-fallback"
+        return result
+    }
+
     private fun useXrayMultiplex(profile: Profile): Boolean {
         if (profile.protocol != Protocol.VLESS && profile.protocol != Protocol.VMESS) return false
         if (xrayMultiplexDisabledKey == profileKey(profile)) return false
-        // Multiplex stays OFF unless this profile explicitly enabled it;
-        // profiles saved before the control was added also resolve to OFF.
-        return profile.resolvedMultiplex()
+        // SlowDNS bridge multiplex is on unless the profile explicitly turned
+        // it off (see XrayConfigBuilder.shouldUseMultiplex); ordinary profiles
+        // stay opt-in.
+        return XrayConfigBuilder.shouldUseMultiplex(profile)
     }
 
-    private fun establishInterface(): ParcelFileDescriptor? {
+    private fun checkDns(s: ConnectSession, timeout: Long): ConnectivityChecker.Result {
+        var dns = s.verifyDns(timeoutMs = timeout)
+        if (!dns.ok && !s.cancelled && dns.latencyMs < timeout / 2) {
+            dns = s.verifyDns(timeoutMs = timeout - dns.latencyMs, domain = SLOWDNS_INNER_DNS_PROBE_DOMAIN)
+        }
+        return ConnectivityChecker.Result(dns.ok, detail = dns.detail, latencyMs = dns.latencyMs)
+    }
+
+    private fun checkPayload(
+        s: ConnectSession, connector: ProxyConnector, preliminary: ConnectivityChecker.Result
+    ): ConnectivityChecker.Result {
+        for (endpoint in DnsOverHttps.internetChecks) try {
+            s.token.throwIfCancelled()
+            val budget = if (s.profile.usesDnstt || s.profile.protocol == Protocol.SLOWDNS) 12_000 else 6_000
+            val start = System.nanoTime()
+            val end = start + budget * 1_000_000L
+            connector.openTcp(endpoint.host, 443, budget).use { stream ->
+                val timer = java.util.Timer("hc-https-deadline", true)
+                try {
+                    timer.schedule(object : java.util.TimerTask() {
+                        override fun run() = stream.close()
+                    }, ((end - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L))
+                    s.token.throwIfCancelled()
+                    DnsOverHttps.verifyInternet(stream, endpoint, end)
+                    if (System.nanoTime() >= end) throw java.net.SocketTimeoutException()
+                    if (s.cancelled || s.hcNetworkIsStale(SlowDnsProbe.selectedNetwork())) {
+                        return preliminary.copy(online = false, statusCode = 0, detail = "HC network changed during verification")
+                    }
+                    DiagnosticLog.stage("HTTPS_PAYLOAD", "verified ${endpoint.host} TLS and response body through tunnel")
+                    return preliminary.copy(statusCode = 200, endpoint = endpoint.host,
+                        latencyMs = (System.nanoTime() - start) / 1_000_000L,
+                        detail = "HTTPS body verified via ${endpoint.host}; ${preliminary.detail}")
+                } finally { timer.cancel() }
+            }
+        } catch (e: Exception) {
+            if (s.cancelled || s.token.isCancelled) break
+            DiagnosticLog.stage("HTTPS_FAILED", "${endpoint.host}: ${e.javaClass.simpleName}")
+        }
+        return preliminary.copy(online = false, statusCode = 0, detail = "Tunnel failed HTTPS payload verification")
+    }
+
+    private fun establishInterface(network: android.net.Network?): ParcelFileDescriptor? {
         val builder = Builder()
             .setSession("BD All Net")
             .setMtu(MTU)
@@ -1671,6 +2421,9 @@ class BdVpnService : VpnService() {
         runCatching { builder.allowFamily(android.system.OsConstants.AF_INET) }
         // The cores connect out themselves; never route them back into the tun.
         runCatching { builder.addDisallowedApplication(packageName) }
+            .onSuccess { com.bdallnet.vpn.data.DiagnosticLog.event("VPN app exclusion succeeded for com.bdallnet.vpn") }
+            .onFailure { com.bdallnet.vpn.data.DiagnosticLog.event("VPN app exclusion failed: ${it.javaClass.name}: ${it.message}") }
+        if (network != null) builder.setUnderlyingNetworks(arrayOf(network))
         builder.setBlocking(true)
         return builder.establish()
     }
@@ -1722,6 +2475,8 @@ class BdVpnService : VpnService() {
                 }
                 else -> {
                     toTearDown = session
+                    toTearDown?.watchdog?.let { mainHandler.removeCallbacks(it) }
+                    toTearDown?.watchdog = null
                     session = null
                     wasDisconnected = false
                     VpnStatus.phase.value = VpnPhase.DISCONNECTING
@@ -1744,7 +2499,7 @@ class BdVpnService : VpnService() {
             // Cancellation and resource teardown run off the main thread;
             // teardownAndWait() cancels the session first so blocking
             // connects/probes/sockets unblock immediately.
-            runCatching { toTearDown?.teardownAndWait() }
+            runCatching { toTearDown?.teardownAndWait(if (auto) "auto-reconnect" else reason ?: "disconnect") }
             mainHandler.post { finalizeDisconnected() }
         }, "vpn-teardown").apply { isDaemon = true }.start()
     }
@@ -1895,6 +2650,7 @@ class BdVpnService : VpnService() {
         VpnStatus.connectivityJitterMs.value = 0
         VpnStatus.connectivityProbeLossPct.value = 0
         VpnStatus.connectivityProbes.value = 0
+        VpnStatus.tunnelPingMs.value = 0L
     }
 
     private fun cancelOngoingNotification() {
@@ -1978,9 +2734,11 @@ class BdVpnService : VpnService() {
             autoReconnectTriggered = false
             lastNetworkReconnectAt = 0L
             current = session
+            current?.watchdog?.let { mainHandler.removeCallbacks(it) }
+            current?.watchdog = null
             session = null
         }
-        current?.let { runCatching { it.teardownAndWait(joinTimeoutMs = 0) } }
+        current?.let { runCatching { it.teardownAndWait("service-destroyed", joinTimeoutMs = 0) } }
         UsageRepository.flush()
         uploadBytes.set(0)
         downloadBytes.set(0)

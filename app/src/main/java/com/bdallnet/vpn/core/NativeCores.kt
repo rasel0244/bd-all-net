@@ -44,6 +44,7 @@ internal class ProcessTail(
     private val lines = Collections.synchronizedList(ArrayList<String>())
     @Volatile private var thread: Thread? = null
     @Volatile private var stopped = false
+    @Volatile var onExit: (() -> Unit)? = null
 
     fun start() {
         if (stopped) return
@@ -61,6 +62,12 @@ internal class ProcessTail(
                     }
                 }
             }
+            // EOF alone is not evidence of a dead core. Reuse the existing
+            // log thread to wait for actual exit, independent of VPN probes.
+            if (!stopped) runCatching {
+                process.waitFor()
+                if (!stopped) onExit?.invoke()
+            }
         }
         t.isDaemon = true
         t.name = "proc-$tag"
@@ -70,6 +77,7 @@ internal class ProcessTail(
 
     fun stop() {
         stopped = true
+        onExit = null
         runCatching { process.inputStream.close() }
         runCatching { thread?.interrupt() }
         thread = null
@@ -81,8 +89,9 @@ internal class ProcessTail(
 }
 
 internal fun waitForTcpPort(port: Int, timeoutMs: Long, alive: () -> Boolean): Boolean {
-    val deadline = System.currentTimeMillis() + timeoutMs
-    while (System.currentTimeMillis() < deadline) {
+    val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+    var pauseMs = 5L
+    while (System.nanoTime() < deadline) {
         // A cancelled connect interrupts its worker; stop polling at once
         // instead of waiting out the full startup budget.
         if (Thread.currentThread().isInterrupted) return false
@@ -93,10 +102,10 @@ internal fun waitForTcpPort(port: Int, timeoutMs: Long, alive: () -> Boolean): B
                 return true
             }
         } catch (_: Throwable) {
-            // Poll a ready loopback listener promptly instead of waiting 150 ms
-            // between checks; this shaves setup time without changing cores.
+            // Catch fast local starts without busy polling a slow launch.
             try {
-                Thread.sleep(60)
+                Thread.sleep(pauseMs)
+                pauseMs = minOf(60L, pauseMs * 2)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return false

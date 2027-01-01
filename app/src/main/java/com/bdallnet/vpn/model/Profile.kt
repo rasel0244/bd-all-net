@@ -29,7 +29,7 @@ enum class Protocol(val label: String, val defaultPort: Int) {
 
 enum class ResolverMode(val label: String) {
     AUTO("Automatic (AUTO)"),
-    MANUAL("Manual");
+    MANUAL("Manual DNS");
 
     companion object {
         fun of(name: String?): ResolverMode =
@@ -200,8 +200,59 @@ data class Profile(
      * null means the profile predates the control; multiplex is OFF unless
      * the profile explicitly enables it.
      */
-    val multiplex: Boolean? = null
+    val multiplex: Boolean? = null,
+    /** Absent in older backups: preserve their original routing decision. */
+    val slowDnsEnabled: Boolean? = null,
+    val sshPayload: String = "",
+    val sshProxy: String = "",
+    val sshOptions: SshOptions = SshOptions()
 ) {
+    val proxyOn: Boolean get() = sshOptions.enabled ?: sshProxy.isNotBlank()
+    val slowDnsOn: Boolean get() = slowDnsEnabled ?: (protocol == Protocol.SLOWDNS ||
+        (protocol.usesXray && dnsDomain.isNotBlank() && publicKey.isNotBlank()))
+
+    fun toggleSlowDns(enabled: Boolean): Profile = copy(
+        slowDnsEnabled = enabled,
+        protocol = if (protocol.usesSsh) {
+            if (enabled) Protocol.SLOWDNS else Protocol.SSH
+        } else protocol,
+        hcMode = hcMode || (enabled && slowDnsEnabled == null && !slowDnsOn &&
+            dnsDomain.isBlank() && publicKey.isBlank() && dnsType == DnsType.AUTO)
+    )
+
+    fun selectProtocol(selection: Protocol): Profile = selectProtocol(selection, null)
+
+    internal fun selectProtocol(selection: Protocol, restored: Profile?): Profile {
+        val target = if (!selection.usesSsh) selection else if (slowDnsOn) Protocol.SLOWDNS else Protocol.SSH
+        if (target == protocol) return this
+        // Only profile metadata and the outer DNS transport belong to every tab.
+        val fields = restored ?: Profile(id = id, protocol = target, port = target.defaultPort,
+            security = if (target.usesSsh) "none" else "tls")
+        return fields.copy(id = id, protocol = target, expiresAt = expiresAt, remark = remark,
+            locked = locked, lockMode = lockMode, lockFileName = lockFileName,
+            lockBackupFingerprint = lockBackupFingerprint,
+            slowDnsEnabled = if (dnsDomain.isNotBlank() || protocol == Protocol.SLOWDNS) slowDnsOn else slowDnsEnabled,
+            dnsDomain = dnsDomain, publicKey = publicKey, resolver = resolver, resolverMode = resolverMode,
+            dnsType = dnsType, hcMode = hcMode, mtu = mtu)
+    }
+
+    fun withServer(link: Profile): Profile {
+        if (link.protocol == Protocol.SSH) {
+            val ssh = selectProtocol(Protocol.SSH)
+            return ssh.copy(name = link.name.ifBlank { ssh.name }, server = link.server, port = link.port,
+                username = link.username, password = link.password)
+        }
+        require(link.protocol.usesXray)
+        val base = selectProtocol(link.protocol)
+        return base.copy(name = link.name.ifBlank { base.name },
+            server = link.server, port = link.port, uuid = if (link.protocol == Protocol.TROJAN) "" else link.uuid,
+            password = if (link.protocol == Protocol.TROJAN) link.password else "",
+            vlessEncryption = if (link.protocol == Protocol.VLESS) link.vlessEncryption else "none",
+            security = link.security, sni = link.sni, wsHost = link.wsHost, wsPath = link.wsPath,
+            alterId = link.alterId, vmessSecurity = link.vmessSecurity,
+            tlsFingerprint = link.tlsFingerprint, alpn = link.alpn,
+            allowInsecure = link.allowInsecure, multiplex = link.multiplex ?: base.multiplex)
+    }
     val address: String get() = server.trim()
 
     /** Effective multiplex state for VLESS/VMess; OFF unless explicitly enabled. */
@@ -243,7 +294,7 @@ data class Profile(
      * key; one without the other is rejected by validation.
      */
     val usesDnstt: Boolean
-        get() = dnsDomain.isNotBlank() && publicKey.isNotBlank()
+        get() = slowDnsOn && dnsDomain.isNotBlank() && publicKey.isNotBlank()
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -266,6 +317,13 @@ data class Profile(
         put("alterId", alterId)
         put("vmessSecurity", vmessSecurity)
         put("dnsDomain", dnsDomain)
+        slowDnsEnabled?.let { put("slowDnsEnabled", it) }
+        if (sshPayload.isNotEmpty()) put("sshPayload", sshPayload)
+        if (sshProxy.isNotEmpty()) put("sshProxy", sshProxy)
+        sshOptions.enabled?.let { put("sshProxyEnabled", it) }
+        if (sshOptions.username.isNotEmpty()) put("sshProxyUser", sshOptions.username)
+        if (sshOptions.password.isNotEmpty()) put("sshProxyPassword", sshOptions.password)
+        if (!sshOptions.payloadEnabled) put("sshPayloadEnabled", false)
         put("publicKey", publicKey)
         put("resolverMode", resolverMode.name)
         put("resolver", resolver)
@@ -345,6 +403,11 @@ data class Profile(
             alpn = normalizeAlpn(o.optString("alpn")),
             allowInsecure = o.optBoolean("allowInsecure", false) || o.optBoolean("insecure", false),
             multiplex = multiplex,
+            slowDnsEnabled = parseOptionalBoolean(o.opt("slowDnsEnabled")),
+            sshPayload = o.optString("sshPayload"),
+            sshProxy = o.optString("sshProxy"),
+            sshOptions = SshOptions(parseOptionalBoolean(o.opt("sshProxyEnabled")),
+                o.optString("sshProxyUser"), o.optString("sshProxyPassword"), o.optBoolean("sshPayloadEnabled", true)),
             alterId = o.optInt("alterId", 0),
             vmessSecurity = o.optString("vmessSecurity", "auto").ifBlank { "auto" },
             dnsDomain = o.optString("dnsDomain"),

@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+      # v1.1.13 is distributed manually from the approved, signed APK.
+      - "!v1.1.13"
   workflow_dispatch:
     inputs:
       version:
@@ -24,6 +26,8 @@ concurrency:
 
 jobs:
   release:
+    # Also block workflow_dispatch for that version or from its tag.
+    if: github.ref != 'refs/tags/v1.1.13' && inputs.version != '1.1.13'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

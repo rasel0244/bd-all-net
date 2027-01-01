@@ -18,13 +18,14 @@ data class LogLine(
  */
 object LogStore {
 
-    private const val MAX_LINES = 600
+    internal const val MAX_LINES = 600
 
     private val buffer = Collections.synchronizedList(ArrayList<LogLine>(MAX_LINES))
     private val _lines = MutableStateFlow<List<LogLine>>(emptyList())
     val lines: StateFlow<List<LogLine>> = _lines
 
     fun add(message: String, level: LogLine.Level = LogLine.Level.INFO) {
+        com.bdallnet.vpn.data.DiagnosticLog.applicationEvent(message)
         synchronized(buffer) {
             buffer.add(LogLine(System.currentTimeMillis(), level, message))
             while (buffer.size > MAX_LINES) buffer.removeAt(0)

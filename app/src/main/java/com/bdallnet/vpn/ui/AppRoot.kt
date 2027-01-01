@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -391,27 +392,38 @@ fun AppRoot(
 
     val active = profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull()
 
-    var pendingProfile by remember { mutableStateOf<Profile?>(null) }
+    // The system can recreate this activity while VPN consent is on screen.
+    // Save only the requested ID. Never put the profile into a saved-state Bundle.
+    var pendingProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val profile = pendingProfile
-        pendingProfile = null
-        if (result.resultCode == Activity.RESULT_OK && profile != null) {
-            BdVpnService.connect(context, profile.id)
-        } else {
-            LogStore.warn("VPN permission was not granted")
+        val requested = pendingProfileId
+        pendingProfileId = null
+        when {
+            result.resultCode != Activity.RESULT_OK -> LogStore.warn("VPN permission was not granted")
+            requested == null || ProfileRepository.active()?.id != requested ->
+                LogStore.warn("VPN profile changed while waiting for permission. Connect again.")
+            else -> BdVpnService.connect(context, requested)
         }
     }
 
     fun startProfile(profile: Profile) {
         ProfileRepository.setActive(profile.id)
-        val prepare = VpnService.prepare(context)
-        if (prepare != null) {
-            pendingProfile = profile
-            consentLauncher.launch(prepare)
-        } else {
-            BdVpnService.connect(context, profile.id)
+        try {
+            val prepare = VpnService.prepare(context)
+            if (prepare != null) {
+                pendingProfileId = profile.id
+                consentLauncher.launch(prepare)
+            } else {
+                BdVpnService.connect(context, profile.id)
+            }
+        } catch (_: ActivityNotFoundException) {
+            pendingProfileId = null
+            LogStore.error("This device cannot open the VPN permission dialog")
+        } catch (_: SecurityException) {
+            pendingProfileId = null
+            LogStore.error("Android blocked the VPN permission request")
         }
     }
 
@@ -443,7 +455,7 @@ fun AppRoot(
                 }
             }
         ) { padding ->
-            Box(Modifier.fillMaxSize().padding(padding)) {
+            Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                 when (tab) {
                     0 -> HomeScreen(
                         active = active,

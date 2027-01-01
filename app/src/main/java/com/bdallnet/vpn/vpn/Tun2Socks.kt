@@ -1,9 +1,11 @@
 package com.bdallnet.vpn.vpn
 
+import android.content.Context
 import android.os.ParcelFileDescriptor
 import com.bdallnet.vpn.core.SmartDnsResolver
 import com.bdallnet.vpn.net.Duplex
 import com.bdallnet.vpn.net.ProxyConnector
+import com.bdallnet.vpn.net.UdpDnsConnector
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
@@ -35,7 +37,13 @@ class Tun2Socks(
     private val onDownload: (Long) -> Unit,
     private val log: (String) -> Unit,
     dnsTimeoutMs: Long = 6_000L,
-    private val smartDns: SmartDnsResolver? = null
+    private val smartDns: SmartDnsResolver? = null,
+    private val slowDnsUdpDns: Boolean = false,
+    dnsCacheScope: String = "default",
+    private val slowDnsRttMs: Long = 0L,
+    private val serverProvidedResolver: String? = null,
+    private val appContext: Context? = null,
+    private val cellularHc: Boolean = false
 ) {
 
     private companion object {
@@ -85,10 +93,21 @@ class Tun2Socks(
     private val mss = (mtu - 40).coerceIn(536, 1400)
     private val dnsForwarder: DnsForwarder by lazy {
         DnsForwarder(
-            opener = { host, port, connectTimeoutMs -> openStream(host, port, connectTimeoutMs) },
+            opener = { host, port, connectTimeoutMs -> openStream(host, port, connectTimeoutMs, dns = true) },
+            cellularHc = cellularHc,
             log = log,
             timeoutMs = dnsTimeoutMs,
-            smartDns = smartDns
+            smartDns = smartDns,
+            slowDnsUdpMode = slowDnsUdpDns,
+            cacheScope = dnsCacheScope,
+            slowDnsRttMs = slowDnsRttMs,
+            serverResolver = serverProvidedResolver,
+            context = appContext,
+            udpQuery = { host, port, query, timeoutMs ->
+                val udp = connector as? UdpDnsConnector
+                    ?: throw IOException("Active tunnel connector does not support UDP DNS")
+                udp.queryUdp(host, port, query, timeoutMs)
+            }
         )
     }
 
@@ -122,10 +141,37 @@ class Tun2Socks(
     @Volatile private var reader: Thread? = null
     @Volatile private var timer: Thread? = null
 
-    fun start() {
-        if (!running.compareAndSet(false, true)) return
-        reader = spawn("tun-read") { readLoop() }
-        timer = spawn("tun-timer") { timerLoop() }
+    private val appSlots = if (cellularHc && slowDnsUdpDns)
+        com.bdallnet.vpn.core.DnsttRunner.cellularAppGate()
+    else null
+    private val appSlotWaiters: MutableSet<Thread> =
+        Collections.newSetFromMap(ConcurrentHashMap<Thread, Boolean>())
+    private val appSlotWaitersLock = Any()
+    private val ready = java.util.concurrent.CountDownLatch(if (cellularHc) 1 else 0)
+    fun allowAppTraffic() = ready.countDown()
+    private var stopped = false
+    @Synchronized fun beginStop() {
+        if (stopped) return
+        stopped = true
+        running.set(false)
+        ready.countDown()
+        synchronized(appSlotWaitersLock) { appSlotWaiters.forEach { it.interrupt() } }
+        dnsForwarder.close()
+    }
+
+    @Volatile var onLoopExit: (() -> Unit)? = null
+    private val loopExited = AtomicBoolean(false)
+    private fun runLoop(block: () -> Unit) {
+        try { block() } finally {
+            loopExited.set(true)
+            if (running.get()) onLoopExit?.invoke()
+        }
+    }
+
+    @Synchronized fun start() {
+        if (stopped || !running.compareAndSet(false, true)) return
+        reader = spawn("tun-read") { runLoop { ready.await(); if (running.get()) readLoop() } }
+        timer = spawn("tun-timer") { runLoop { timerLoop() } }
         log("Tunnel data path started (mtu=$mtu, mss=$mss, wscale=$OUR_WSCALE)")
     }
 
@@ -134,9 +180,15 @@ class Tun2Socks(
      * thread exiting means traffic or TCP retransmission/timers have stopped.
      */
     fun isHealthy(): Boolean =
-        running.get() && reader?.isAlive == true && timer?.isAlive == true
+        running.get() && !loopExited.get() && reader?.isAlive == true && timer?.isAlive == true
 
-    data class DnsVerification(val ok: Boolean, val detail: String)
+    data class DnsVerification(
+        val ok: Boolean,
+        val detail: String,
+        val latencyMs: Long = 0L,
+        val resolver: String = "",
+        val protocol: String = ""
+    )
 
     /**
      * Verify the TUN DNS forwarding path end-to-end by issuing one real DNS A
@@ -154,7 +206,13 @@ class Tun2Socks(
         }
         return try {
             val result = dnsForwarder.probe(server, domain, timeoutMs)
-            DnsVerification(result.ok, result.detail)
+            DnsVerification(
+                result.ok,
+                result.detail,
+                result.latencyMs,
+                result.resolver,
+                result.protocol
+            )
         } catch (t: Throwable) {
             DnsVerification(
                 false,
@@ -163,14 +221,23 @@ class Tun2Socks(
         }
     }
 
+    /** Best-known/last-known inner resolver selected through the tunnel. */
+    fun innerResolverSummary(): String = dnsForwarder.currentSelectionSummary()
+
+    /** Start Smart Auto DNS measurements only after the tunnel is verified. */
+    fun allowSmartBenchmark() {
+        dnsForwarder.allowSmartBenchmark()
+    }
+
     fun stop() {
-        running.set(false)
+        beginStop()
+        onLoopExit = null
+        timer?.interrupt()
         sessions.values.forEach { runCatching { it.closeNow() } }
         sessions.clear()
         val streams = openStreams.toList()
         openStreams.clear()
         streams.forEach { runCatching { it.close() } }
-        runCatching { dnsForwarder.close() }
         // Closing the VPN descriptor tears down the system VPN interface and
         // unblocks the data path; never leave it open on disconnect.
         runCatching { tun.close() }
@@ -203,17 +270,62 @@ class Tun2Socks(
         return t
     }
 
-    private fun openStream(host: String, port: Int, connectTimeoutMs: Int = 0): Duplex {
-        val raw = if (connectTimeoutMs > 0) {
-            connector.openTcp(host, port, connectTimeoutMs)
-        } else {
-            connector.openTcp(host, port)
+    private fun openStream(host: String, port: Int, connectTimeoutMs: Int = 0, dns: Boolean = false): Duplex {
+        val slot = if (dns) null else appSlots
+        val lease = if (slot != null) {
+            val current = Thread.currentThread()
+            synchronized(appSlotWaitersLock) {
+                appSlotWaiters.add(current)
+                if (!running.get()) current.interrupt()
+            }
+            try {
+                slot.acquireTestLease(cancelled = { !running.get() })
+            } finally {
+                synchronized(appSlotWaitersLock) { appSlotWaiters.remove(current) }
+            }
+        } else null
+        val raw = try {
+            if (!running.get()) throw IOException("Tunnel is stopped")
+            if (dns && connector is com.bdallnet.vpn.net.Socks5Connector && connectTimeoutMs > 0) {
+                connector.openTcp(host, port, connectTimeoutMs, dns = true)
+            } else if (connectTimeoutMs > 0) {
+                connector.openTcp(host, port, connectTimeoutMs)
+            } else connector.openTcp(host, port)
+        } catch (t: Throwable) {
+            lease?.release("connector-open-failed")
+            throw t
         }
         lateinit var wrapper: Duplex
-        wrapper = Duplex(raw.input, raw.output) {
+        val trackedInput = object : java.io.FilterInputStream(raw.input) {
+            override fun read(): Int {
+                val value = super.read()
+                if (value >= 0) lease?.recordBytesDown(1)
+                return value
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val count = super.read(b, off, len)
+                if (count > 0) lease?.recordBytesDown(count)
+                return count
+            }
+        }
+        val trackedOutput = object : java.io.FilterOutputStream(raw.output) {
+            override fun write(b: Int) {
+                out.write(b)
+                lease?.recordBytesUp(1)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                out.write(b, off, len)
+                if (len > 0) lease?.recordBytesUp(len)
+            }
+        }
+        wrapper = Duplex(trackedInput, trackedOutput) {
             openStreams.remove(wrapper)
             runCatching { raw.close() }
+            lease?.release("tun-stream-closed")
         }
+        lease?.onStallClose { wrapper.close() }
         openStreams.add(wrapper)
         if (!running.get()) {
             openStreams.remove(wrapper)
@@ -235,7 +347,8 @@ class Tun2Socks(
             } catch (_: Throwable) {
                 break
             }
-            if (n <= 0) continue
+            if (n < 0) break
+            if (n == 0) continue
             // Actual TUN interface counter: every IPv4 packet read from the
             // TUN device is upload traffic, exactly once at this boundary.
             // This covers all protocols passing through the VPN interface.
@@ -246,7 +359,7 @@ class Tun2Socks(
                 log("packet error: ${t.message}")
             }
         }
-        log("Tunnel read loop stopped")
+        log("Tunnel read loop stopped (shutdown=${!running.get()})")
     }
 
     private fun handlePacket(p: ByteArray, length: Int) {

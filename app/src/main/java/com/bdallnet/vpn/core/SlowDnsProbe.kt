@@ -7,6 +7,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.provider.Settings
+import android.telephony.TelephonyManager
+import com.bdallnet.vpn.data.DiagnosticLog
 import com.bdallnet.vpn.data.LogStore
 import com.bdallnet.vpn.model.DnsType
 import com.bdallnet.vpn.model.Profile
@@ -18,6 +21,7 @@ import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Inet6Address
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -71,7 +75,14 @@ object SlowDnsProbe {
         val records: List<String> = emptyList()
     )
 
-    data class TunnelCheck(val ok: Boolean, val latencyMs: Long, val detail: String)
+    data class HcPath(val candidate: ResolverCandidate, val mtu: Int)
+    data class TunnelCheck(val ok: Boolean, val latencyMs: Long, val detail: String, val path: HcPath? = null)
+
+    private class ProbeGroup(
+        val paths: HcProbePaths,
+        val primary: ResolverCandidate,
+        val remaining: List<ResolverCandidate>
+    )
 
     data class Resolved(
         val resolver: String,
@@ -82,7 +93,11 @@ object SlowDnsProbe {
         val typeLatencyMs: Long = 0L,
         val typeDetail: String = "",
         val failures: List<String> = emptyList(),
-        val networkLabel: String = ""
+        val networkLabel: String = "",
+        val mtu: Int = 0,
+        /** True when this selection came from the short-lived fast-repeat cache. */
+        val fromCache: Boolean = false,
+        val hcNetwork: Network? = null
     )
 
     /** One non-VPN Android network that can carry resolver probes. */
@@ -101,14 +116,17 @@ object SlowDnsProbe {
         val resolver: String,
         val source: ResolverSource,
         val type: DnsType?,
-        val fingerprint: String
+        val fingerprint: String,
+        val mtu: Int = 0
     )
 
     private data class TypeSelection(
         val type: DnsType,
         val latencyMs: Long,
         val detail: String,
-        val failures: List<String>
+        val failures: List<String>,
+        val mtu: Int = 0,
+        val winner: ResolverCandidate? = null
     )
 
     private class ProbeFailure(
@@ -122,8 +140,37 @@ object SlowDnsProbe {
     private const val PREF_TYPE_PREFIX = "type_"
     private const val PREF_FINGERPRINT_PREFIX = "fingerprint_"
     private const val PREF_SAVED_AT_PREFIX = "saved_at_"
-    private const val DNS_QUERY_TIMEOUT_MS = 1500
-    private const val RESOLVER_QUERY_ATTEMPTS = 2
+    private const val PREF_MTU_PREFIX = "mtu_"
+    private const val PREF_CONTEXT_PREFIX = "context_"
+    /**
+     * Repeat-connect cache is persisted per profile in SharedPreferences and
+     * invalidated only on a real profile/network change (or a failed live
+     * bridge validation). Seven days keeps quick reconnects warm across app
+     * restarts without ever bypassing the real bridge probe.
+     */
+    private const val FAST_CACHE_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
+    // UDP/53 on mobile data drops datagrams silently; the measured round trip
+    // of a working public resolver on the broken run was 1.41 s, which the old
+    // 1.2 s single-attempt probe reported as "timeout" and made the whole
+    // connect fail. Each resolver question now gets a 2 s ACK timeout.
+    private const val DNS_QUERY_TIMEOUT_MS = SlowDnsNetworkPolicy.DNS_PROBE_TIMEOUT_MS
+    private const val RESOLVER_QUERY_ATTEMPTS = SlowDnsNetworkPolicy.DNS_PROBE_ATTEMPTS
+    /**
+     * Hard cap for the resolver-liveness phase so a dead UDP/53 path can never
+     * block the VPN connect indefinitely: once the budget is spent the connect
+     * fails with the collected per-resolver detail instead of waiting on more
+     * dead candidates.
+     */
+    private const val DNS_DISCOVERY_BUDGET_MS = SlowDnsNetworkPolicy.DISCOVERY_BUDGET_MS
+    /**
+     * Per-resolver liveness cap so one blackholed resolver cannot consume the
+     * whole discovery budget.
+     */
+    private const val DNS_PROBE_RESOLVER_BUDGET_MS = SlowDnsNetworkPolicy.RESOLVER_PROBE_BUDGET_MS
+    /** Bounded wait for Android to publish the active network and its carrier DNS. */
+    private const val UNDERLYING_WAIT_MS = 2_500L
+    private const val UNDERLYING_WAIT_STEP_MS = 250L
+    private const val MAX_NETWORK_CHANGE_RESTARTS = 2
     private const val TYPE_TUNNEL_TIMEOUT_MS = 5000
     // Measured on the live HC server (2026-12-26): healthy HC tunnel probes
     // completed in 2.1-7.8 s and transient failures cleared on a second try,
@@ -133,23 +180,42 @@ object SlowDnsProbe {
     private const val HC_PROBE_ATTEMPTS = 2
     private const val LEGACY_TUNNEL_TIMEOUT_MS = 6500
 
-    /** Fallback bootstrap/resolver servers, probed individually in this order. */
-    private val publicResolvers = listOf(
-        "8.8.8.8",
-        "8.8.4.4",
-        "1.1.1.1",
-        "1.0.0.1",
-        "9.9.9.9"
-    )
+    /**
+     * HC EDNS MTU fallback order. 1232 is tried first because the live HC
+     * server enforces >= 1232 (smaller values are answered with FORMERR);
+     * the lower values remain as automatic fallbacks for servers configured
+     * with a smaller minimum. Every attempt is logged as SLOWDNS_ATTEMPT.
+     */
+    private val AUTO_MTU_CANDIDATES = listOf(1232, 1000, 800, 512)
+
+    /**
+     * Public fallback bootstrap/resolver servers in the explicit mobile-data
+     * fallback order: Google first, then Cloudflare. Carrier DNS is always
+     * tried before these.
+     */
+    private val publicResolvers = SlowDnsNetworkPolicy.PUBLIC_FALLBACKS
 
     private val networkListeners = CopyOnWriteArraySet<(String) -> Unit>()
     private val monitorLock = Any()
-    private var monitoringStarted = false
+    @Volatile private var monitoringStarted = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val trackedNetworksLock = Any()
     /** Networks currently reported by our non-VPN NetworkCallback (Android 12+ allNetworks replacement). */
     private val trackedNetworks = LinkedHashSet<Network>()
     private var lastNetworkFingerprint: String? = null
+    /** Active non-VPN Android Network selected from ConnectivityManager callbacks. */
+    @Volatile private var activeUnderlyingNetwork: Network? = null
+    /** System default network reported by registerDefaultNetworkCallback (non-VPN aware). */
+    @Volatile private var defaultNetwork: Network? = null
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var activeUnderlyingTransport: String = ""
+    private var lastActiveNetworkSignature: String = ""
+    /** Incremented whenever the active underlying network or its DNS changes. */
+    @Volatile private var networkEpoch: Long = 0L
+    /** In-flight SlowDNS probe signals cancelled when the active network changes. */
+    private val activeProbeSignals = CopyOnWriteArraySet<CancellationSignal>()
+    private val hcProbeSignals = CopyOnWriteArraySet<CancellationSignal>()
+    @Volatile private var privateDnsWarned = false
 
     /** BdVpnService registers VpnService.protect(DatagramSocket) here. */
     @Volatile
@@ -222,23 +288,126 @@ object SlowDnsProbe {
     fun resolveForConnect(
         context: Context,
         profile: Profile,
-        signal: CancellationSignal? = null
+        signal: CancellationSignal? = null,
+        preferCached: Boolean = false
+    ): Resolved {
+        // Ensure the active-network tracker (and its immediate callbacks) is
+        // registered in whichever process is resolving, so detection never
+        // waits for a later network event.
+        runCatching { startNetworkMonitoring(context) }
+        var restarts = 0
+        while (true) {
+            signal?.throwIfCancelled()
+            val epoch = networkEpoch
+            val network = if (profile.hcMode) selectedNetwork() else null
+            val probeSignal = CancellationSignal()
+            val forwardCancel: (() -> Unit)? = if (signal != null) {
+                { probeSignal.cancel() }
+            } else {
+                null
+            }
+            if (signal != null && forwardCancel != null) signal.onCancel(forwardCancel)
+            activeProbeSignals.add(probeSignal)
+            if (profile.hcMode) hcProbeSignals.add(probeSignal)
+            try {
+                val fingerprint = if (profile.hcMode) networkFingerprint(context) else null
+                val result = resolveForConnectInternal(context, profile, probeSignal, preferCached)
+                val current = if (profile.hcMode) networkFingerprint(context) else null
+                val stale = networkEpoch != epoch || (profile.hcMode &&
+                    (network != selectedNetwork() || current != fingerprint))
+                if (stale && restarts < MAX_NETWORK_CHANGE_RESTARTS) {
+                    restarts++
+                    DiagnosticLog.stage(
+                        "SLOWDNS_NETWORK_RESTART",
+                        "reason=active-network-changed-during-resolution attempt=$restarts"
+                    )
+                    continue
+                }
+                if (profile.hcMode) check(!stale && network != null) { "HC network unavailable or changed during discovery" }
+                // Never stamp a proof obtained on the previous Android network
+                // with the new fingerprint, or refresh the age of a cache hit.
+                probeSignal.throwIfCancelled()
+                if (!result.fromCache && (current == null || current.isNotBlank())) {
+                    saveSelection(context, profile, result.resolver, result.resolverSource, result.dnsType,
+                        result.mtu, current ?: networkFingerprint(context))
+                }
+                probeSignal.throwIfCancelled()
+                if (!profile.hcMode) return result
+                return result.copy(hcNetwork = network)
+            } catch (c: ConnectionCancelledException) {
+                if (signal?.isCancelled == true) throw c
+                if (networkEpoch != epoch && restarts < MAX_NETWORK_CHANGE_RESTARTS) {
+                    restarts++
+                    DiagnosticLog.stage(
+                        "SLOWDNS_NETWORK_RESTART",
+                        "reason=outdated-probe-cancelled-by-network-change attempt=$restarts"
+                    )
+                    continue
+                }
+                throw c
+            } finally {
+                activeProbeSignals.remove(probeSignal)
+                hcProbeSignals.remove(probeSignal)
+                if (signal != null && forwardCancel != null) signal.removeOnCancel(forwardCancel)
+            }
+        }
+    }
+
+    private fun resolveForConnectInternal(
+        context: Context,
+        profile: Profile,
+        signal: CancellationSignal?,
+        preferCached: Boolean
     ): Resolved {
         signal?.throwIfCancelled()
         val domain = profile.dnsDomain.trim()
         require(domain.isNotBlank()) { "SlowDNS tunnel domain is empty" }
         require(profile.publicKey.trim().isNotBlank()) { "SlowDNS server public key is empty" }
+        warnPrivateDns(context)
 
         // Liveness is checked with the selected record type when one is
         // chosen. For AUTO use a neutral A/TXT query so a resolver is not
         // rejected merely because it does not answer one extended QTYPE; the
         // real tunnel probe below still verifies the record type that is used.
         val probeQtype = when (profile.dnsType) {
-            DnsType.AUTO -> if (profile.hcMode) 16 else 1
+            DnsType.AUTO -> 1
             else -> profile.dnsType.qtype ?: 16
         }
         val manualResolver = profile.resolverMode == ResolverMode.MANUAL && profile.resolver.trim().isNotBlank()
+        // A connect that starts within a few hundred ms of mobile data coming
+        // up used to run its whole discovery against a half-initialised
+        // network: the diagnostic log recorded
+        // "SLOWDNS_UNDERLYING active=none networks=net-419(cellular,unvalidated,
+        // DNS no DNS)" and then discovered nothing, because Android publishes
+        // the default network and its carrier DNS a moment later. Wait a short,
+        // bounded moment for the carrier's own DNS to appear before falling
+        // back, so the first discovery after a hand-off already uses it.
+        awaitUnderlyingNetwork(context, signal, requireCarrierDns = !manualResolver)
         val underlying = underlyingNetworks(context)
+        val paths = HcProbePaths(profile.resolverMode)
+        /** Manual-mode failures kept so the automatic fallback can report them. */
+        var manualFailures: List<String> = emptyList()
+        // Record what the active non-VPN network actually advertises so a
+        // missing SIM/carrier DNS entry is visible in the log instead of only
+        // surfacing as a later "timeout" on a public fallback.
+        DiagnosticLog.stage(
+            "SLOWDNS_UNDERLYING",
+            "active=${activeUnderlyingTransport.ifBlank { "none" }} " +
+                "networks=${describeUnderlyingNetworks(underlying)} " +
+                "carrierDns=${underlying.filter { it.transport == "cellular" }
+                    .flatMap { it.dnsServers }.distinct().joinToString(",").ifBlank { "none" }}"
+        )
+        if (activeUnderlyingTransport == "cellular" &&
+            underlying.none { it.transport == "cellular" && it.dnsServers.isNotEmpty() }
+        ) {
+            // Some carriers do not publish DNS in LinkProperties until the
+            // PDP context is fully up. Say so instead of silently pretending
+            // SIM/carrier DNS was tried, so the fallback order stays honest.
+            DiagnosticLog.stage(
+                "SLOWDNS_CARRIER_DNS_MISSING",
+                "transport=cellular advertised=none next=nameserver-then-public"
+            )
+        }
         if (manualResolver) {
             val chain = SlowDnsSupport.normalizeResolverChain(profile.resolver, profile.server)
             if (chain.isEmpty()) {
@@ -274,16 +443,16 @@ object SlowDnsProbe {
             for ((index, candidate) in allCandidates.withIndex()) {
                 signal?.throwIfCancelled()
                 val address = candidate.address
+                if (!paths.eligible(address)) continue
                 val where = describeCandidate(candidate)
-                val answer = queryWithRetry(
+                val answer = probeResolverLiveness(
                     address,
-                    probeName(domain),
+                    domain,
                     probeQtype,
-                    DNS_QUERY_TIMEOUT_MS,
-                    RESOLVER_QUERY_ATTEMPTS,
                     signal,
                     candidate.network,
-                    candidate.networkLabel
+                    candidate.networkLabel,
+                    candidate.transport
                 )
                 LogStore.info(
                     "SlowDNS manual: [${index + 1}/${allCandidates.size}] $where DNS probe " +
@@ -291,11 +460,12 @@ object SlowDnsProbe {
                         else "FAILED (${answer.detail})"
                 )
                 if (!answer.ok) {
+                    if (profile.hcMode && candidate.network == selectedNetwork()) paths.rejectLiveness(address)
                     resolverFailures += "$where: ${answer.detail}"
                     continue
                 }
                 val selection = try {
-                    resolveType(context, profile, address, signal)
+                    resolveType(context, profile, ProbeGroup(paths, candidate, allCandidates.drop(index + 1)), signal)
                 } catch (t: Throwable) {
                     if (t is ConnectionCancelledException || signal?.isCancelled == true) {
                         throw ConnectionCancelledException()
@@ -305,37 +475,27 @@ object SlowDnsProbe {
                     LogStore.warn("SlowDNS manual: resolver $where type check failed: ${t.message}")
                     continue
                 }
-                saveSelection(context, profile, address, ResolverSource.MANUAL, selection.type)
-                LogStore.info(
-                    "SlowDNS manual: selected resolver $where, DNS type ${selection.type.label} " +
-                        "(${answer.latencyMs} ms DNS, ${selection.latencyMs} ms tunnel)"
-                )
-                return Resolved(
-                    resolver = address,
-                    resolverSource = ResolverSource.MANUAL,
-                    dnsType = selection.type,
-                    latencyMs = answer.latencyMs,
-                    detail = answer.detail,
-                    typeLatencyMs = selection.latencyMs,
-                    typeDetail = selection.detail,
-                    failures = resolverFailures + selection.failures,
-                    networkLabel = candidate.networkLabel
-                )
+                return resolvedProof(profile, candidate, answer, selection, resolverFailures)
             }
-            throw IllegalStateException(
-                "Manual resolver did not pass a real DNS check through the underlying " +
-                    "mobile/Wi-Fi network. Tried ${resolverFailures.joinToString("; ")}. " +
-                    "Check the address or switch DNS Resolver to Automatic."
+            LogStore.warn(
+                "SlowDNS manual: resolver did not answer a real DNS check; falling back to " +
+                    "automatic carrier-first discovery instead of blocking the connection"
             )
+            DiagnosticLog.stage(
+                "SLOWDNS_MANUAL_FALLBACK",
+                "reason=manual-resolver-unreachable next=automatic-discovery " +
+                    "tried=${resolverFailures.joinToString("; ")}"
+            )
+            manualFailures = resolverFailures.toList()
         }
 
-        // Automatic resolver selection: dynamic SIM/carrier and Wi-Fi DNS from
-        // non-VPN LinkProperties first, then cached success, then the five
-        // public fallbacks individually, then the profile nameserver hostname
-        // resolved through a reachable bootstrap resolver. Every candidate must
-        // pass a real DNS query AND a real tunnel check before it is selected.
-        require(profile.resolverMode != ResolverMode.MANUAL) {
-            "Manual resolver mode needs a resolver address"
+        // AUTO discovery keeps Google first. HC alternatives use already
+        // expanded endpoints and require a real end-to-end tunnel reply;
+        // a control query alone can never make them the winner.
+        // A manual address that does not answer real DNS falls through here on
+        // purpose: a dead UDP/53 path must not block the connect forever.
+        if (profile.resolverMode == ResolverMode.MANUAL && !manualResolver) {
+            throw IllegalStateException("Manual resolver mode needs a resolver address")
         }
         if (underlying.isEmpty()) {
             throw IllegalStateException(
@@ -343,12 +503,77 @@ object SlowDnsProbe {
                     "is available (offline or VPN-only). Turn on mobile data/Wi-Fi and try again."
             )
         }
+        if (preferCached) {
+            fastCachedSelection(context, profile, underlying)?.let { cached ->
+                if (!paths.eligible(cached.resolver)) return@let
+                // A cache hit says the resolver worked on this selector's
+                // fingerprint at some earlier time. It does NOT prove the
+                // carrier path answers right now: the fingerprint is built
+                // from the stable SIM identity plus the network's DNS list,
+                // so a cellular handover into a fresh `rmnet_data*` interface
+                // with the same carrier DNS keeps the same fingerprint while
+                // the UDP path itself is still warming up. The tier-1 probes
+                // skipped here are exactly what discovery does before it
+                // trusts a resolver, so a cached entry is now held to the
+                // same liveness test. A resolver that cannot answer its own
+                // control query would only fail the bridge probe 5-10 s
+                // later, with no discovery fallback left to try.
+                val candidate = cachedCandidates(underlying, cached)
+                val cachedAnswer = if (candidate == null) {
+                    null
+                } else {
+                    probeResolverLiveness(
+                        cached.resolver,
+                        profile.dnsDomain.trim(),
+                        probeQtype,
+                        signal,
+                        candidate.network,
+                        candidate.networkLabel,
+                        candidate.transport
+                    )
+                }
+                if (cachedAnswer?.ok == true) {
+                    DiagnosticLog.stage(
+                        "SLOWDNS_FAST_CACHE",
+                        "resolver=${cached.resolver} source=${cached.resolverSource.name} " +
+                            "type=${cached.dnsType.name} mtu=${cached.mtu} " +
+                            "reason=recent-valid-selection-same-network; verifying via real bridge probe"
+                    )
+                    LogStore.info(
+                        "SlowDNS: fast cached resolver ${cached.resolver} [${cached.resolverSource.label}], " +
+                            "DNS type ${cached.dnsType.label}, MTU ${cached.mtu}; real bridge validation required"
+                    )
+                    return cached
+                }
+                if (profile.hcMode && candidate != null && candidate.network == selectedNetwork()) {
+                    paths.rejectLiveness(cached.resolver)
+                }
+                DiagnosticLog.stage(
+                    "SLOWDNS_FAST_CACHE_REJECTED",
+                    "resolver=${cached.resolver} source=${cached.resolverSource.name} " +
+                        "reason=${cachedAnswer?.detail ?: "no-underlying-network-for-resolver"} " +
+                        "next=full-discovery"
+                )
+                LogStore.warn(
+                    "SlowDNS: cached resolver ${cached.resolver} did not answer a liveness probe " +
+                        "on the current network (${cachedAnswer?.detail ?: "no network"}); " +
+                        "running full discovery instead"
+                )
+            }
+        }
         LogStore.info("SlowDNS auto: underlying networks: ${describeUnderlyingNetworks(underlying)}")
+        DiagnosticLog.stage(
+            "SLOWDNS_BINDING_CHECK",
+            "protectAvailable=${socketProtector != null} " +
+                "networks=${underlying.joinToString(",") { "${it.label}:${it.transport}" }} " +
+                "exemptApp=com.bdallnet.vpn"
+        )
         val resolverFailures = mutableListOf<String>()
+        resolverFailures += manualFailures
         val allCandidates = candidates(context, profile, underlying).flatMap { rawCandidate ->
             signal?.throwIfCancelled()
             expandCandidate(context, rawCandidate, underlying, signal, resolverFailures)
-        }
+        }.distinctBy { it.address }
         if (allCandidates.isEmpty()) {
             throw IllegalStateException(
                 "Automatic resolver detection failed: no usable resolver candidate through the " +
@@ -357,19 +582,30 @@ object SlowDnsProbe {
                     resolverFailures.joinToString("; ")
             )
         }
+        val discoveryStart = System.nanoTime()
         for ((index, candidate) in allCandidates.withIndex()) {
             signal?.throwIfCancelled()
             val address = candidate.address
+            if (!paths.eligible(address)) continue
             val where = describeCandidate(candidate)
-            val answer = queryWithRetry(
+            if (budgetSpent(discoveryStart, DNS_DISCOVERY_BUDGET_MS)) {
+                DiagnosticLog.stage(
+                    "SLOWDNS_DISCOVERY_BUDGET",
+                    "spentMs=$DNS_DISCOVERY_BUDGET_MS tried=${index}/${allCandidates.size} " +
+                        "next=$where"
+                )
+                resolverFailures += "$where: skipped (DNS discovery budget " +
+                    "${DNS_DISCOVERY_BUDGET_MS / 1000}s spent)"
+                break
+            }
+            val answer = probeResolverLiveness(
                 address,
-                probeName(domain),
+                domain,
                 probeQtype,
-                DNS_QUERY_TIMEOUT_MS,
-                RESOLVER_QUERY_ATTEMPTS,
                 signal,
                 candidate.network,
-                candidate.networkLabel
+                candidate.networkLabel,
+                candidate.transport
             )
             LogStore.info(
                 "SlowDNS auto: [${index + 1}/${allCandidates.size}] $where DNS probe " +
@@ -381,23 +617,9 @@ object SlowDnsProbe {
                 continue
             }
             try {
-                val selection = resolveType(context, profile, address, signal)
-                saveSelection(context, profile, address, candidate.source, selection.type)
-                LogStore.info(
-                    "SlowDNS auto: [${index + 1}/${allCandidates.size}] $where passed tunnel check " +
-                        "with DNS type ${selection.type.label} in ${selection.latencyMs} ms"
-                )
-                return Resolved(
-                    resolver = address,
-                    resolverSource = candidate.source,
-                    dnsType = selection.type,
-                    latencyMs = answer.latencyMs,
-                    detail = answer.detail,
-                    typeLatencyMs = selection.latencyMs,
-                    typeDetail = selection.detail,
-                    failures = resolverFailures + selection.failures,
-                    networkLabel = candidate.networkLabel
-                )
+                val group = ProbeGroup(paths, candidate, allCandidates.drop(index + 1))
+                val selection = resolveType(context, profile, group, signal)
+                return resolvedProof(profile, candidate, answer, selection, resolverFailures)
             } catch (t: Throwable) {
                 if (t is ConnectionCancelledException || signal?.isCancelled == true) {
                     throw ConnectionCancelledException()
@@ -416,6 +638,180 @@ object SlowDnsProbe {
                 "resolver(s): ${resolverFailures.joinToString("; ")}"
         )
     }
+
+    private fun resolvedProof(
+        profile: Profile, primary: ResolverCandidate, answer: DnsAnswer,
+        selection: TypeSelection, failures: List<String>
+    ): Resolved {
+        val winner = selection.winner ?: primary
+        val mtu = selection.mtu.takeIf { it > 0 } ?: profile.mtu
+        LogStore.info("SlowDNS: ${describeCandidate(winner)} passed tunnel check with " +
+            "DNS type ${selection.type.label}, MTU $mtu in ${selection.latencyMs} ms")
+        // The alternate's real bridge proof is stronger than a control DNS
+        // answer. Don't report the original resolver's NXDOMAIN or latency for it.
+        val control = answer.takeIf { winner == primary }
+        return Resolved(
+            winner.address, winner.source, selection.type, control?.latencyMs ?: 0L,
+            control?.detail ?: "verified by alternate tunnel reply", selection.latencyMs,
+            selection.detail, failures + selection.failures, winner.networkLabel, mtu
+        )
+    }
+
+    /**
+     * Pick the underlying network a cached resolver belongs to, so its
+     * liveness probe is bound to the same interface the bridge will use.
+     * Carrier-sourced entries only match a cellular network and Wi-Fi entries
+     * only a Wi-Fi network; anything else returns null and the cache entry is
+     * rejected instead of probing over the wrong transport.
+     */
+    private fun cachedCandidates(
+        underlying: List<UnderlyingNetwork>,
+        cached: Resolved
+    ): ResolverCandidate? {
+        val wanted = when (cached.resolverSource) {
+            ResolverSource.CARRIER -> "cellular"
+            ResolverSource.WIFI -> "wifi"
+            else -> ""
+        }
+        val match = underlying.firstOrNull { wanted.isBlank() || it.transport == wanted }
+            ?: return null
+        return ResolverCandidate(
+            address = cached.resolver,
+            source = cached.resolverSource,
+            network = match.network,
+            networkLabel = match.label,
+            transport = match.transport
+        )
+    }
+
+    /**
+     * Return a recent resolver/type/MTU that already passed real DNS and
+     * tunnel probes on this exact profile and underlying network. This only
+     * skips the duplicate pre-connect probe; the caller must still start the
+     * real tunnel and pass its live bridge-ready probe before marking the VPN
+     * connected. Any cached failure falls back to full discovery.
+     */
+    private fun fastCachedSelection(
+        context: Context,
+        profile: Profile,
+        underlying: List<UnderlyingNetwork>
+    ): Resolved? {
+        fun miss(reason: String, detail: String = ""): Resolved? {
+            LogStore.info(
+                "SlowDNS: fast cache miss ($reason)" +
+                    if (detail.isBlank()) "" else " — $detail"
+            )
+            DiagnosticLog.stage(
+                "SLOWDNS_FAST_CACHE_MISS",
+                "reason=$reason profile=${profile.id}" +
+                    if (detail.isBlank()) "" else " detail=$detail"
+            )
+            return null
+        }
+        val prefs = try {
+            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        } catch (t: Throwable) {
+            return miss("prefs-unavailable", t.javaClass.simpleName)
+        }
+        val savedContext = prefs.getString(PREF_CONTEXT_PREFIX + profile.id, null)
+            ?: return miss("not-saved")
+        val expectedContext = profileCacheContext(profile)
+        // Accept records written by test7 and earlier, where the context used
+        // the raw profile type name instead of the normalized AUTO/RX class.
+        val legacyContext = profileCacheContext(profile, profile.dnsType.name)
+        if (savedContext != expectedContext && savedContext != legacyContext) {
+            return miss("profile-context-mismatch", "profile=${profile.id}")
+        }
+        val saved = readSavedSelection(context, profile)
+            ?: return miss("invalid-or-not-saved")
+        // Decide reuse from the ACTIVE transport, not from whatever the
+        // underlying list happens to list first: that list can still contain
+        // stale Wi-Fi (or link-local/empty-DNS) entries while Android already
+        // routes over mobile data, and a stale winner was then reused across a
+        // Wi-Fi -> cellular round trip without a fresh carrier probe.
+        val primaryTransport = SlowDnsNetworkPolicy.primaryTransportForCache(
+            activeUnderlyingTransport,
+            underlying.firstOrNull()?.transport.orEmpty()
+        )
+        if (!SlowDnsNetworkPolicy.savedSourceAllowedOnTransport(saved.source.name, primaryTransport)) {
+            return miss(
+                "stale-source-for-transport",
+                "savedSource=${saved.source.name} activeTransport=${primaryTransport.ifBlank { "unknown" }} " +
+                    "transportSource=${if (activeUnderlyingTransport.isNotBlank()) "tracked" else "underlying-list"}"
+            )
+        }
+        val type = saved.type ?: return miss("dns-type-invalid")
+        val savedAt = prefs.getLong(PREF_SAVED_AT_PREFIX + profile.id, 0L)
+        val now = System.currentTimeMillis()
+        val fingerprint = networkFingerprint(context)
+        val decision = SlowDnsCachePolicy.decide(
+            profileType = profile.dnsType,
+            savedType = type,
+            savedFingerprint = saved.fingerprint,
+            currentFingerprint = fingerprint,
+            savedMtu = saved.mtu,
+            savedAt = savedAt,
+            now = now,
+            maxAgeMs = FAST_CACHE_MAX_AGE_MS
+        )
+        if (!decision.hit) {
+            val detail = decision.missDetail.ifBlank {
+                "savedAt=$savedAt now=$now savedType=${type.name} profileType=${profile.dnsType.name}"
+            }
+            return miss(decision.missReason ?: "cache-miss", detail)
+        }
+        val networkLabel = underlying.firstOrNull()?.label.orEmpty()
+        val hitKind = decision.kind ?: SlowDnsCachePolicy.HitKind.PROFILE_FALLBACK
+        val detail = when (hitKind) {
+            SlowDnsCachePolicy.HitKind.EXACT_FINGERPRINT ->
+                "same stable SIM/network fingerprint and DNS type class"
+            SlowDnsCachePolicy.HitKind.PROFILE_FALLBACK ->
+                "profile-level saved winner; ${decision.missDetail}; live validation required"
+        }
+        DiagnosticLog.stage(
+            SlowDnsCachePolicy.HIT_MARKER,
+            "resolver=${saved.resolver} source=${saved.source.name} " +
+                "type=${type.name} profileType=${profile.dnsType.name} mtu=${saved.mtu} " +
+                "profile=${profile.id} kind=${hitKind.name} " +
+                "savedFingerprint=${saved.fingerprint.hashCode()} " +
+                "currentFingerprint=${fingerprint.hashCode()} " +
+                "ageMs=${now - savedAt} maxAgeMs=$FAST_CACHE_MAX_AGE_MS detail=$detail"
+        )
+        LogStore.info(
+            "SlowDNS: fast cache hit for ${profile.name.ifBlank { profile.id }} " +
+                "(${hitKind.name.lowercase()}): ${saved.resolver} [${saved.source.label}], " +
+                "DNS type ${type.label}, MTU ${saved.mtu}; live bridge validation required"
+        )
+        return Resolved(
+            resolver = saved.resolver,
+            resolverSource = saved.source,
+            dnsType = type,
+            latencyMs = 0L,
+            detail = "fast cached selection ($detail)",
+            typeLatencyMs = 0L,
+            typeDetail = "cached",
+            networkLabel = networkLabel,
+            mtu = saved.mtu,
+            fromCache = true
+        )
+    }
+
+    private fun profileCacheContext(
+        profile: Profile,
+        dnsTypeKey: String = SlowDnsCachePolicy.profileDnsClass(profile.dnsType)
+    ): String = listOf(
+        "v1",
+        profile.id,
+        profile.protocol.name,
+        profile.server.trim(),
+        profile.port.toString(),
+        profile.dnsDomain.trim(),
+        profile.publicKey.trim().hashCode().toString(),
+        dnsTypeKey,
+        profile.resolverMode.name,
+        profile.resolver.trim(),
+        profile.mtu.toString()
+    ).joinToString("|")
 
     private fun describeCandidate(candidate: ResolverCandidate): String {
         val parts = mutableListOf(candidate.source.label)
@@ -627,12 +1023,27 @@ object SlowDnsProbe {
     private fun formatEndpoint(host: String, port: Int): String =
         if (host.contains(':') && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
 
+    private fun mtuCandidates(context: Context, profile: Profile): List<Int> {
+        if (!profile.hcMode) return listOf(profile.mtu.coerceIn(512, 1400))
+        val fingerprint = networkFingerprint(context)
+        val savedMtu = readSavedSelection(context, profile)
+            ?.takeIf { it.fingerprint.isNotBlank() && it.fingerprint == fingerprint }
+            ?.mtu
+            ?.takeIf { it in 512..1400 }
+        return buildList {
+            add(profile.mtu.coerceIn(512, 1400))
+            if (savedMtu != null) add(savedMtu)
+            addAll(AUTO_MTU_CANDIDATES)
+        }.distinct()
+    }
+
     private fun resolveType(
         context: Context,
         profile: Profile,
-        resolver: String,
+        group: ProbeGroup,
         signal: CancellationSignal? = null
     ): TypeSelection {
+        val resolver = group.primary.address
         signal?.throwIfCancelled()
         val selected = profile.dnsType
         val selectedSupported = if (profile.hcMode) selected.hcSupported else selected.supported
@@ -649,7 +1060,7 @@ object SlowDnsProbe {
             )
         }
         return when (selected) {
-            DnsType.AUTO -> selectAutoType(context, profile, resolver, signal)
+            DnsType.AUTO -> selectAutoType(context, profile, group, signal)
             DnsType.DNSTT -> {
                 LogStore.info("DNSTT: using legacy DNS type DNSTT as TXT")
                 val check = testTunnel(
@@ -660,30 +1071,49 @@ object SlowDnsProbe {
                     DnsType.TXT,
                     signal
                 )
+                logSlowDnsAttempt(resolver, DnsType.TXT, profile.mtu, check)
                 if (!check.ok) {
                     throw ProbeFailure(
                         "DNS type TXT check failed via $resolver: ${check.detail}",
                         listOf("TXT: ${check.detail}")
                     )
                 }
-                TypeSelection(DnsType.TXT, check.latencyMs, check.detail, emptyList())
+                TypeSelection(DnsType.TXT, check.latencyMs, check.detail, emptyList(), profile.mtu)
             }
             else -> {
                 LogStore.info("DNSTT: using manual DNS type ${selected.label}")
-                // Manual HC record types (FT/RX/VX/TXT/NULL) use the same
-                // measured 10 s + one-retry HC probe budget as AUTO. The old
-                // single 6.5 s attempt dropped healthy HC starts that took
-                // longer than 6.5 s on degraded mobile paths (measured up to
-                // 7.8 s on the live HC server), so selecting RX/VX/FT manually
-                // could fail even though the mode worked. Standard dnstt
-                // probing is unchanged.
-                val check = if (profile.hcMode) {
-                    probeHcType(context, profile, resolver, selected, signal)
-                } else if (profile.protocol.usesXray) {
+                if (profile.hcMode) {
+                    val failures = mutableListOf<String>()
+                    var lastDetail = "no attempt"
+                    val mtus = mtuCandidates(context, profile)
+                    for ((index, mtu) in mtus.withIndex()) {
+                        signal?.throwIfCancelled()
+                        if (index > 0) {
+                            DiagnosticLog.stage(
+                                "SLOWDNS_MTU_FALLBACK",
+                                "from=${mtus[0]} to=$mtu resolver=$resolver type=${selected.label} " +
+                                    "reason=earlier MTU failed"
+                            )
+                        }
+                        val check = probeHcType(context, profile, group, mtus.drop(index), selected, signal)
+                        if (check.ok) {
+                            return check.selection(selected, failures)
+                        }
+                        lastDetail = check.detail
+                        failures += "${selected.label}@$mtu: ${check.detail}"
+                    }
+                    throw ProbeFailure(
+                        "DNS type ${selected.label} check failed via $resolver for MTU " +
+                            "${mtus.joinToString(",")}: $lastDetail",
+                        failures
+                    )
+                }
+                val check = if (profile.protocol.usesXray) {
                     testXrayTunnel(context, profile, resolver, LEGACY_TUNNEL_TIMEOUT_MS, selected, signal)
                 } else {
                     testTunnel(context, profile, resolver, LEGACY_TUNNEL_TIMEOUT_MS, selected, signal)
                 }
+                logSlowDnsAttempt(resolver, selected, profile.mtu, check)
                 if (!check.ok) {
                     throw ProbeFailure(
                         "DNS type ${selected.label} check failed via $resolver: ${check.detail}",
@@ -694,7 +1124,7 @@ object SlowDnsProbe {
                     "DNSTT: DNS type ${selected.label} tunnel check passed via $resolver " +
                         "in ${check.latencyMs} ms"
                 )
-                TypeSelection(selected, check.latencyMs, check.detail, emptyList())
+                TypeSelection(selected, check.latencyMs, check.detail, emptyList(), profile.mtu)
             }
         }
     }
@@ -708,103 +1138,48 @@ object SlowDnsProbe {
     private fun selectAutoType(
         context: Context,
         profile: Profile,
-        resolver: String,
+        group: ProbeGroup,
         signal: CancellationSignal? = null
     ): TypeSelection {
-        val failures = mutableListOf<String>()
-        val candidates = autoTypeCandidates(context, profile)
+        val resolver = group.primary.address
         if (profile.hcMode) {
-            // Compare the named HC modes (FT/RX/VX) with a genuine end-to-end
-            // throughput/latency/jitter/loss benchmark and select the fastest
-            // stable one for this resolver/network. Selection is persisted per
-            // network fingerprint with hysteresis (two meaningful wins needed
-            // to switch). If the benchmark endpoint is unavailable, fall back
-            // to the real tunnel-probe comparison below so working HC servers
-            // are never broken.
-            val bench = SlowDnsBenchmark.selectAutoMode(
-                context,
-                profile,
-                resolver,
-                HC_FAST_COMPARE_TYPES,
-                signal
-            ) { candidate ->
-                probeHcType(context, profile, resolver, candidate, signal)
-            }
-            if (bench != null) {
-                return TypeSelection(
-                    bench.type,
-                    bench.latencyMs,
-                    bench.detail,
-                    failures + bench.failures
-                )
-            }
-            val measured = mutableListOf<TypeSelection>()
-            val compared = LinkedHashSet<DnsType>()
-            for (candidate in HC_FAST_COMPARE_TYPES) {
+            val mtus = mtuCandidates(context, profile)
+            val allFailures = mutableListOf<String>()
+            for ((index, mtu) in mtus.withIndex()) {
                 signal?.throwIfCancelled()
-                if (!candidate.hcSupported || candidate == DnsType.AUTO || candidate.qtype == null) {
-                    failures += "${candidate.label}: unsupported by the HTTP Custom HC client"
-                    continue
-                }
-                compared.add(candidate)
-                val check = probeHcType(context, profile, resolver, candidate, signal)
-                if (check.ok) {
-                    LogStore.info(
-                        "DNSTT auto: HC ${candidate.label} probe OK via $resolver " +
-                            "in ${check.latencyMs} ms (${check.detail})"
+                if (index > 0) {
+                    DiagnosticLog.stage(
+                        "SLOWDNS_MTU_FALLBACK",
+                        "from=${mtus[0]} to=$mtu resolver=$resolver reason=all types failed at earlier MTU"
                     )
-                    measured += TypeSelection(candidate, check.latencyMs, check.detail, emptyList())
-                } else {
-                    LogStore.info(
-                        "DNSTT auto: HC ${candidate.label} probe failed via $resolver " +
-                            "(${check.detail})"
+                }
+                try {
+                    return selectAutoTypeHcAtMtu(
+                        context,
+                        profile.copy(mtu = mtu),
+                        group, mtus.drop(index),
+                        allowBenchmark = index == 0,
+                        inheritedFailures = allFailures,
+                        signal = signal
                     )
-                    failures += "${candidate.label}: ${check.detail}"
-                }
-            }
-            if (measured.isNotEmpty()) {
-                val fastest = measured.minByOrNull { it.latencyMs } ?: measured.first()
-                LogStore.info(
-                    "DNSTT auto: selected ${fastest.type.label} via $resolver as fastest working HC mode " +
-                        "(${measured.joinToString { "${it.type.label}=${it.latencyMs} ms" }})"
-                )
-                return TypeSelection(
-                    fastest.type,
-                    fastest.latencyMs,
-                    fastest.detail + " (fastest of " +
-                        measured.joinToString { "${it.type.label}=${it.latencyMs}ms" } + ")",
-                    failures
-                )
-            }
-            // None of FT/RX/VX worked: keep the existing first-working fallback
-            // for TXT/NULL so working HC servers are never broken by the
-            // benchmark probes.
-            for (candidate in candidates) {
-                if (candidate in compared) continue
-                signal?.throwIfCancelled()
-                if (!candidate.hcSupported || candidate == DnsType.AUTO || candidate.qtype == null) {
-                    failures += "${candidate.label}: unsupported by the HTTP Custom HC client"
-                    continue
-                }
-                val check = probeHcType(context, profile, resolver, candidate, signal)
-                if (check.ok) {
-                    LogStore.info(
-                        "DNSTT auto: selected fallback ${candidate.label} via $resolver " +
-                            "in ${check.latencyMs} ms (${check.detail})"
+                } catch (t: ProbeFailure) {
+                    allFailures += t.failures.ifEmpty {
+                        listOf("MTU $mtu: ${t.message ?: "no working record type"}")
+                    }
+                    LogStore.warn(
+                        "DNSTT auto: no HC record type worked via $resolver at MTU $mtu; " +
+                            "trying next MTU"
                     )
-                    return TypeSelection(candidate, check.latencyMs, check.detail, failures)
                 }
-                LogStore.info(
-                    "DNSTT auto: ${candidate.label} failed via $resolver; trying next " +
-                        "(${check.detail})"
-                )
-                failures += "${candidate.label}: ${check.detail}"
             }
             throw ProbeFailure(
-                "AUTO DNS type found no working supported record type via $resolver.",
-                failures
+                "AUTO DNS type found no working supported record type via $resolver for MTU " +
+                    "${mtus.joinToString(",")}.",
+                allFailures
             )
         }
+        val failures = mutableListOf<String>()
+        val candidates = autoTypeCandidates(context, profile)
         for (candidate in candidates) {
             signal?.throwIfCancelled()
             val candidateSupported = candidate.supported
@@ -817,12 +1192,13 @@ object SlowDnsProbe {
             } else {
                 testTunnel(context, profile, resolver, TYPE_TUNNEL_TIMEOUT_MS, candidate, signal)
             }
+            logSlowDnsAttempt(resolver, candidate, profile.mtu, check)
             if (check.ok) {
                 LogStore.info(
                     "DNSTT auto: selected ${candidate.label} via $resolver " +
                         "in ${check.latencyMs} ms (${check.detail})"
                 )
-                return TypeSelection(candidate, check.latencyMs, check.detail, failures)
+                return TypeSelection(candidate, check.latencyMs, check.detail, failures, profile.mtu)
             }
             LogStore.info(
                 "DNSTT auto: ${candidate.label} failed via $resolver; trying next " +
@@ -832,6 +1208,123 @@ object SlowDnsProbe {
         }
         throw ProbeFailure(
             "AUTO DNS type found no working supported record type via $resolver.",
+            failures
+        )
+    }
+
+    private fun selectAutoTypeHcAtMtu(
+        context: Context,
+        profile: Profile,
+        group: ProbeGroup,
+        mtus: List<Int>,
+        allowBenchmark: Boolean,
+        inheritedFailures: List<String>,
+        signal: CancellationSignal? = null
+    ): TypeSelection {
+        val resolver = group.primary.address
+        val failures = mutableListOf<String>()
+        val candidates = autoTypeCandidates(context, profile)
+        val mtu = profile.mtu.coerceIn(512, 1400)
+        fun probe(type: DnsType) = probeHcType(context, profile, group, mtus, type, signal)
+        fun TunnelCheck.alternate() = path != null && (path.candidate != group.primary || path.mtu != mtu)
+        if (allowBenchmark) {
+            // Compare the named HC modes (FT/RX/VX) with a genuine end-to-end
+            // throughput/latency/jitter/loss benchmark and select the fastest
+            // stable one for this resolver/network. Selection is persisted per
+            // network fingerprint with hysteresis (two meaningful wins needed
+            // to switch). If the benchmark endpoint is unavailable, fall back
+            // to the real tunnel-probe comparison below so working HC servers
+            // are never broken.
+            var validated: TunnelCheck? = null
+            val bench = SlowDnsBenchmark.selectAutoMode(
+                context,
+                profile,
+                resolver,
+                HC_FAST_COMPARE_TYPES,
+                signal
+            ) { candidate ->
+                probe(candidate).also { validated = it }
+            }
+            if (bench != null) {
+                // A cached mode can be revalidated by the alternate. The old
+                // benchmark and its resolver do not describe that new path.
+                validated?.takeIf { it.ok && it.alternate() }?.let { return it.selection(bench.type, inheritedFailures) }
+                return TypeSelection(
+                    bench.type,
+                    bench.latencyMs,
+                    bench.detail,
+                    inheritedFailures + bench.failures,
+                    mtu
+                )
+            }
+        }
+        val measured = mutableListOf<TypeSelection>()
+        val compared = LinkedHashSet<DnsType>()
+        for (candidate in HC_FAST_COMPARE_TYPES) {
+            signal?.throwIfCancelled()
+            if (!candidate.hcSupported || candidate == DnsType.AUTO || candidate.qtype == null) {
+                failures += "${candidate.label}: unsupported by the HTTP Custom HC client"
+                continue
+            }
+            compared.add(candidate)
+            val check = probe(candidate)
+            if (check.ok) {
+                if (check.alternate()) {
+                    // Don't displace an already working primary during AUTO's
+                    // comparison of additional record types.
+                    if (measured.isNotEmpty()) break
+                    return check.selection(candidate, inheritedFailures + failures)
+                }
+                LogStore.info(
+                    "DNSTT auto: HC ${candidate.label} probe OK via $resolver " +
+                        "at MTU $mtu in ${check.latencyMs} ms (${check.detail})"
+                )
+                measured += TypeSelection(candidate, check.latencyMs, check.detail, emptyList(), mtu)
+            } else {
+                LogStore.info(
+                    "DNSTT auto: HC ${candidate.label} probe failed via $resolver " +
+                        "at MTU $mtu (${check.detail})"
+                )
+                failures += "${candidate.label}@$mtu: ${check.detail}"
+            }
+        }
+        if (measured.isNotEmpty()) {
+            val fastest = measured.minByOrNull { it.latencyMs } ?: measured.first()
+            LogStore.info(
+                "DNSTT auto: selected ${fastest.type.label} via $resolver as fastest working HC mode " +
+                    "at MTU $mtu (${measured.joinToString { "${it.type.label}=${it.latencyMs} ms" }})"
+            )
+            return TypeSelection(
+                fastest.type,
+                fastest.latencyMs,
+                fastest.detail + " (MTU $mtu, fastest of " +
+                    measured.joinToString { "${it.type.label}=${it.latencyMs}ms" } + ")",
+                inheritedFailures + failures,
+                mtu
+            )
+        }
+        // None of FT/RX/VX worked: keep the existing first-working fallback
+        // for TXT/NULL so working HC servers are never broken by the
+        // benchmark probes.
+        for (candidate in candidates) {
+            if (candidate in compared) continue
+            signal?.throwIfCancelled()
+            if (!candidate.hcSupported || candidate == DnsType.AUTO || candidate.qtype == null) {
+                failures += "${candidate.label}: unsupported by the HTTP Custom HC client"
+                continue
+            }
+            val check = probe(candidate)
+            if (check.ok) {
+                return check.selection(candidate, inheritedFailures + failures)
+            }
+            LogStore.info(
+                "DNSTT auto: ${candidate.label} failed via $resolver at MTU $mtu; trying next " +
+                    "(${check.detail})"
+            )
+            failures += "${candidate.label}@$mtu: ${check.detail}"
+        }
+        throw ProbeFailure(
+            "No HC record type passed via $resolver at MTU $mtu.",
             failures
         )
     }
@@ -865,7 +1358,8 @@ object SlowDnsProbe {
                     ok && it != DnsType.AUTO && it != DnsType.DNSTT
                 }
             val fingerprint = prefs.getString(PREF_FINGERPRINT_PREFIX + profile.id, null).orEmpty()
-            SavedSelection(resolver, source, type, fingerprint)
+            val mtu = prefs.getInt(PREF_MTU_PREFIX + profile.id, 0)
+            SavedSelection(resolver, source, type, fingerprint, mtu)
         } catch (_: Throwable) {
             null
         }
@@ -892,7 +1386,9 @@ object SlowDnsProbe {
         profile: Profile,
         resolver: String,
         source: ResolverSource,
-        type: DnsType
+        type: DnsType,
+        mtu: Int,
+        fingerprint: String
     ) {
         runCatching {
             context.applicationContext
@@ -901,12 +1397,20 @@ object SlowDnsProbe {
                 .putString(PREF_RESOLVER_PREFIX + profile.id, resolver)
                 .putString(PREF_SOURCE_PREFIX + profile.id, source.name)
                 .putString(PREF_TYPE_PREFIX + profile.id, type.name)
-                .putString(PREF_FINGERPRINT_PREFIX + profile.id, networkFingerprint(context))
+                .putString(PREF_FINGERPRINT_PREFIX + profile.id, fingerprint)
+                .putInt(PREF_MTU_PREFIX + profile.id, mtu)
+                .putString(PREF_CONTEXT_PREFIX + profile.id, profileCacheContext(profile))
                 .putLong(PREF_SAVED_AT_PREFIX + profile.id, System.currentTimeMillis())
                 .apply()
             LogStore.info(
-                "SlowDNS: cached resolver $resolver [${source.label}] and DNS type ${type.label} " +
-                    "for ${profile.name.ifBlank { profile.id }}"
+                "SlowDNS: cached resolver $resolver [${source.label}], DNS type ${type.label}, " +
+                    "MTU $mtu for ${profile.name.ifBlank { profile.id }} and this SIM/network"
+            )
+            DiagnosticLog.stage(
+                "SLOWDNS_FAST_CACHE_SAVED",
+                "resolver=$resolver type=${type.name} mtu=$mtu profile=${profile.id} " +
+                    "fingerprint=${fingerprint.hashCode()} " +
+                    "maxAgeMs=$FAST_CACHE_MAX_AGE_MS"
             )
         }
     }
@@ -953,26 +1457,55 @@ object SlowDnsProbe {
                 }
             }
         }
-        // 1. Active non-VPN LinkProperties DNS: cellular SIM/carrier and Wi-Fi.
-        for (net in networks) {
-            for (dns in net.dnsServers) add(dns, net.source, net)
-        }
         val primary = networks.firstOrNull()
-        // 2. Previously successful cached resolver, but only while the
-        // underlying SIM/Wi-Fi fingerprint is unchanged. A network change
-        // invalidates the cache so fresh LinkProperties DNS is used first.
+        val primaryTransport = primary?.transport.orEmpty()
+        // AUTO prefers the proven Google UDP/53 path, retaining all
+        // underlying-network resolvers immediately afterward as fallback.
+        // Manual mode's explicit selection path is unchanged.
+        val autoResolverOrder = profile.resolverMode == ResolverMode.AUTO
+        val underlyingResolvers = networks.flatMap { it.dnsServers }
+        if (autoResolverOrder) {
+            val orderedEarly = SlowDnsNetworkPolicy.autoResolverOrder(true, underlyingResolvers, publicResolvers)
+            for (resolver in orderedEarly) {
+                val isGoogle = resolver == publicResolvers.firstOrNull()
+                val net = if (isGoogle) primary else networks.firstOrNull { resolver in it.dnsServers } ?: primary
+                add(resolver, if (isGoogle) ResolverSource.PUBLIC else net?.source ?: ResolverSource.CARRIER, net)
+            }
+        } else {
+            for (net in networks) {
+                for (dns in net.dnsServers) add(dns, net.source, net)
+            }
+        }
+        // 2. Saved resolver only when it was measured on this exact active
+        // network fingerprint AND its source matches the transport (never a
+        // saved Wi-Fi resolver on cellular data). It still must pass the real
+        // DNS + tunnel probe below.
         val fingerprint = networkFingerprint(context)
         readSavedSelection(context, profile)
             ?.takeIf { it.fingerprint.isNotBlank() && it.fingerprint == fingerprint }
+            ?.takeIf {
+                SlowDnsNetworkPolicy.savedSourceAllowedOnTransport(
+                    it.source.name,
+                    primaryTransport
+                )
+            }
             ?.let { saved ->
                 val source = if (saved.source == ResolverSource.MANUAL) ResolverSource.PUBLIC else saved.source
                 add(saved.resolver, source, primary)
             }
-        // 3. Public fallbacks, tested individually through underlying network.
-        for (public in publicResolvers) add(public, ResolverSource.PUBLIC, primary)
-        // 4. SlowDNS server/nameserver hostname last, resolved via bootstrap.
+        // 3. SlowDNS server/nameserver hostname resolved via bootstrap. The
+        // SlowDNS HC server listens on the server IP itself, so this direct
+        // path skips recursive resolvers: measured on the live server it was
+        // faster cold-start (1.39-1.43 s vs 1.50-1.96 s) and much lower
+        // repeated-request latency (0.81-1.07 s vs 2.1-3.9 s) than public DNS.
         if (profile.server.trim().isNotBlank()) {
             add(profile.server.trim(), ResolverSource.NAMESERVER, primary)
+        }
+        // 4. Public fallbacks. In AUTO the first (8.8.8.8) was
+        // already tried before carrier DNS; the remaining public servers keep
+        // their established order here.
+        for (public in if (autoResolverOrder) emptyList() else publicResolvers) {
+            add(public, ResolverSource.PUBLIC, primary)
         }
         return result.values.toList()
     }
@@ -1002,6 +1535,126 @@ object SlowDnsProbe {
         return (listOfNotNull(active) + legacy).distinct()
     }
 
+    private fun isNonVpnInternetCapabilities(caps: NetworkCapabilities): Boolean {
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return false
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return true
+        // During a Wi-Fi -> mobile-data hand-off Android can briefly clear the
+        // INTERNET capability while the link is already usable. Keep the real
+        // interface in the candidate list so the connect does not fall back to
+        // "no underlying network" in the middle of a switch.
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    private fun transportOf(caps: NetworkCapabilities): String = when {
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+        else -> "other"
+    }
+
+    private fun classifyNetwork(cm: ConnectivityManager, network: Network): UnderlyingNetwork? {
+        val caps = cm.getNetworkCapabilities(network) ?: return null
+        if (!isNonVpnInternetCapabilities(caps)) return null
+        val props = cm.getLinkProperties(network) ?: return null
+        val transport = transportOf(caps)
+        val source = if (transport == "cellular") ResolverSource.CARRIER else ResolverSource.WIFI
+        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val label = props.interfaceName?.takeIf { it.isNotBlank() } ?: "net-${network.hashCode()}"
+        val dns = props.dnsServers
+            .mapNotNull { it.hostAddress?.trim()?.takeIf { h -> h.isNotBlank() } }
+            .filter { !isLoopbackResolver(it) }
+            .filter { !SlowDnsNetworkPolicy.isUnusableProbeAddress(it) }
+            .distinct()
+        val rank = when {
+            validated && transport == "wifi" -> 0
+            validated && transport == "cellular" -> 1
+            validated -> 2
+            transport == "cellular" -> 3
+            transport == "wifi" -> 4
+            else -> 5
+        }
+        return UnderlyingNetwork(
+            network = network,
+            label = label,
+            transport = transport,
+            source = source,
+            validated = validated,
+            active = false,
+            dnsServers = dns,
+            rank = rank
+        )
+    }
+
+    private fun allUnderlyingEntries(cm: ConnectivityManager): List<UnderlyingNetwork> {
+        val active = runCatching { cm.activeNetwork }.getOrNull()
+        return (listOfNotNull(active) + currentNetworks(cm))
+            .distinct()
+            .mapNotNull { classifyNetwork(cm, it) }
+            .distinctBy { it.network }
+    }
+
+    /**
+     * Select the actual active non-VPN underlying network. When our VPN is the
+     * system default, cm.activeNetwork is the VPN itself, so use the network
+     * tracked from ConnectivityManager callbacks and otherwise the validated
+     * underlying network in rank order.
+     */
+    private fun chooseActiveEntry(
+        cm: ConnectivityManager,
+        entries: List<UnderlyingNetwork>
+    ): UnderlyingNetwork? {
+        if (entries.isEmpty()) return null
+        val cmActive = runCatching { cm.activeNetwork }.getOrNull()
+        entries.firstOrNull { it.network == cmActive }?.let { return it }
+        defaultNetwork?.let { tracked ->
+            entries.firstOrNull { it.network == tracked }?.let { return it }
+        }
+        activeUnderlyingNetwork?.let { tracked ->
+            entries.firstOrNull { it.network == tracked }?.let { return it }
+        }
+        return entries.sortedWith(compareBy<UnderlyingNetwork> { it.rank }.thenBy { it.label }).first()
+    }
+
+    /**
+     * Read the active non-VPN Android network and its LinkProperties DNS
+     * servers. VPN/TUN transports are always excluded so probes cannot loop
+     * back into the VPN. When mobile data is the active transport, stale
+     * Wi-Fi networks are excluded so their DNS can never leak into a cellular
+     * connection.
+     */
+    private fun underlyingNetworks(context: Context): List<UnderlyingNetwork> {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return emptyList()
+            val entries = allUnderlyingEntries(cm)
+            val activeEntry = chooseActiveEntry(cm, entries) ?: return emptyList()
+            val primaryTransport = activeEntry.transport
+            val activeHandle = activeEntry.network
+            val filtered = entries.filter {
+                SlowDnsNetworkPolicy.networkAllowedForPrimary(primaryTransport, it.transport)
+            }
+            filtered.map { entry ->
+                val isActive = entry.network == activeHandle
+                val rank = when {
+                    isActive && entry.validated -> 0
+                    isActive -> 1
+                    entry.validated && entry.transport == "cellular" -> 2
+                    entry.validated && entry.transport == "wifi" -> 3
+                    entry.transport == "cellular" -> 4
+                    entry.transport == "wifi" -> 5
+                    entry.validated -> 6
+                    else -> 7
+                }
+                entry.copy(active = isActive, rank = rank)
+            }.sortedWith(compareBy<UnderlyingNetwork> { it.rank }.thenBy { it.label })
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
     /**
      * True when Android currently reports a real non-VPN internet network
      * (Wi-Fi, mobile data, Ethernet, ...). Used by background self-recovery to
@@ -1011,76 +1664,157 @@ object SlowDnsProbe {
     fun hasUnderlyingNetwork(context: Context): Boolean =
         underlyingNetworks(context).isNotEmpty()
 
+    /** The exact Android Network selected for resolver probes and HC sockets. */
+    fun selectedNetwork(): Network? = if (monitoringStarted) activeUnderlyingNetwork else null
+
+    fun isCellular(network: Network?): Boolean = network != null &&
+        network == selectedNetwork() && activeUnderlyingTransport == "cellular"
+
+    internal fun protectHcSocket(socket: DatagramSocket) {
+        check(socketProtector?.invoke(socket) != false) { "HC socket protection failed" }
+    }
+
+
     /**
-     * Read non-VPN Android networks and their LinkProperties DNS servers.
-     * VPN/TUN transports (including this app's own tun0) are always excluded so
-     * resolver probes and bootstrap lookups can never loop back into the VPN.
+     * Recompute the active underlying network from ConnectivityManager state
+     * after a callback, update the cache epoch immediately and cancel any
+     * in-flight DNS probes that belong to the previous network.
      */
-    private fun underlyingNetworks(context: Context): List<UnderlyingNetwork> {
-        return try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return emptyList()
-            val active = runCatching { cm.activeNetwork }.getOrNull()
-            val all = currentNetworks(cm)
-            val result = mutableListOf<UnderlyingNetwork>()
-            for (network in (listOfNotNull(active) + all).distinct()) {
-                val caps = cm.getNetworkCapabilities(network) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                val props = cm.getLinkProperties(network) ?: continue
-                val cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                val ethernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-                val transport = when {
-                    cellular -> "cellular"
-                    wifi -> "wifi"
-                    ethernet -> "ethernet"
-                    else -> "other"
-                }
-                val source = if (cellular) ResolverSource.CARRIER else ResolverSource.WIFI
-                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                val activeNonVpn = active != null && network == active
-                val label = props.interfaceName?.takeIf { it.isNotBlank() }
-                    ?: "net-${network.hashCode()}"
-                val dns = props.dnsServers
-                    .mapNotNull { it.hostAddress }
-                    .filter { it.isNotBlank() && !isLoopbackResolver(it) }
-                // When the VPN is active, activeNetwork is the VPN itself, so
-                // prefer validated Wi-Fi then validated cellular as the real
-                // underlying route. Without a VPN the active network wins.
-                val rank = when {
-                    activeNonVpn && validated -> 0
-                    activeNonVpn -> 1
-                    validated && cellular -> 2
-                    validated && wifi -> 3
-                    cellular -> 4
-                    wifi -> 5
-                    validated -> 6
-                    else -> 7
-                }
-                result += UnderlyingNetwork(
-                    network,
-                    label,
-                    transport,
-                    source,
-                    validated,
-                    activeNonVpn,
-                    dns,
-                    rank
+    private fun refreshActiveUnderlying(
+        context: Context,
+        preferred: Network? = null,
+        allowSwitch: Boolean = false,
+        reason: String,
+        notify: Boolean
+    ) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val entries = allUnderlyingEntries(cm)
+        if (entries.isEmpty()) {
+            // A selected Network becomes unusable as soon as ConnectivityManager
+            // reports that it is gone. Clear the object immediately so HC
+            // sessions cannot continue using a stale bound descriptor while
+            // Android is rebuilding the network list during handover. The
+            // previous transport remains in the signature for diagnostics.
+            if (lastActiveNetworkSignature.isNotBlank()) {
+                activeUnderlyingNetwork = null
+                activeUnderlyingTransport = ""
+                DiagnosticLog.stage(
+                    "SLOWDNS_ACTIVE_NETWORK_UNKNOWN",
+                    "reason=$reason note=cleared-stale-network " +
+                        "lastSignatureHash=${lastActiveNetworkSignature.hashCode()}"
                 )
+                updateActiveSignature(null, context, reason, notify)
+            } else {
+                activeUnderlyingNetwork = null
+                activeUnderlyingTransport = ""
+                updateActiveSignature(null, context, reason, notify)
             }
-            result.sortedWith(compareBy<UnderlyingNetwork> { it.rank }.thenBy { it.label })
-        } catch (_: Throwable) {
-            emptyList()
+            return
         }
+        val cmActive = runCatching { cm.activeNetwork }.getOrNull()
+        val cmActiveEntry = entries.firstOrNull { it.network == cmActive }
+        val currentEntry = activeUnderlyingNetwork?.let { cur -> entries.firstOrNull { it.network == cur } }
+        val preferredEntry = preferred?.let { p -> entries.firstOrNull { it.network == p } }
+        var chosen = cmActiveEntry
+        if (chosen == null) {
+            // A validated system default network is the transport Android is
+            // actually routing traffic through (for example mobile data after
+            // Wi-Fi lost internet but is still reported). Follow it even when
+            // the previously chosen interface is still present, so a Wi-Fi ->
+            // mobile-data hand-off is detected immediately instead of waiting
+            // for the old link to disappear.
+            val defaultEntry = defaultNetwork?.let { d -> entries.firstOrNull { it.network == d } }
+            if (defaultEntry != null && defaultEntry.validated &&
+                defaultEntry.network != currentEntry?.network
+            ) {
+                chosen = defaultEntry
+            }
+        }
+        if (chosen == null && allowSwitch && preferredEntry != null &&
+            preferredEntry.network != currentEntry?.network
+        ) {
+            val canSwitch = currentEntry == null ||
+                (preferredEntry.validated &&
+                    (!currentEntry.validated ||
+                        (currentEntry.transport == "cellular" && preferredEntry.transport != "cellular")))
+            if (canSwitch) chosen = preferredEntry
+        }
+        if (chosen == null) chosen = currentEntry
+        if (chosen == null) {
+            chosen = entries.sortedWith(compareBy<UnderlyingNetwork> { it.rank }.thenBy { it.label }).first()
+        }
+        activeUnderlyingNetwork = chosen.network
+        activeUnderlyingTransport = chosen.transport
+        updateActiveSignature(chosen, context, reason, notify)
+    }
+
+    private fun updateActiveSignature(
+        active: UnderlyingNetwork?,
+        context: Context,
+        reason: String,
+        notify: Boolean
+    ) {
+        val signature = if (active == null) {
+            "none"
+        } else {
+            "${active.network.hashCode()}|${active.transport}|" +
+                active.dnsServers.sorted().joinToString(",")
+        }
+        val changed = signature != lastActiveNetworkSignature
+        // The previous signature carries the transport this app was actually
+        // using until now ("<network>|<transport>|<dns>"), so a hand-off is
+        // reported as from->to instead of looking like another cold start.
+        val previousTransport = lastActiveNetworkSignature
+            .split('|')
+            .getOrNull(1)
+            .orEmpty()
+        lastActiveNetworkSignature = signature
+        if (!changed) {
+            if (notify) notifyNetworkChanged(context, reason)
+            return
+        }
+        networkEpoch++
+        synchronized(hostCacheLock) { hostCache.clear() }
+        for (probe in activeProbeSignals) {
+            runCatching { probe.cancel() }
+        }
+        val currentTransport = active?.transport ?: "none"
+        val transition = SlowDnsNetworkPolicy.transportTransition(
+            previousTransport,
+            currentTransport
+        ) ?: "none"
+        DiagnosticLog.stage(
+            "SLOWDNS_ACTIVE_NETWORK",
+            "reason=$reason transport=$currentTransport " +
+                "network=${active?.label ?: "none"} " +
+                "transition=$transition " +
+                "dns=${active?.dnsServers?.joinToString(",").orEmpty().ifBlank { "none" }} " +
+                "epoch=$networkEpoch"
+        )
+        if (transition != "none") {
+            // Make a Wi-Fi <-> mobile-data hand-off explicit: every resolver
+            // decision saved for the previous transport must be re-derived for
+            // the new one, and the log must show that it happened (the earlier
+            // log only ever recorded "reason=initial" plus "underlying network
+            // lost", so a hand-off looked like a cold start with a stale
+            // resolver).
+            DiagnosticLog.stage(
+                "SLOWDNS_TRANSPORT_TRANSITION",
+                "from=$previousTransport to=$currentTransport " +
+                    "network=${active?.label ?: "none"} " +
+                    "carrierDns=${active?.dnsServers?.joinToString(",").orEmpty().ifBlank { "none" }} " +
+                    "note=resolver-cache-and-probes-reset-for-new-transport"
+            )
+        }
+        if (notify) notifyNetworkChanged(context, reason)
     }
 
     /**
-     * Ordinary DNS servers supplied by the current non-VPN Android networks
-     * (SIM/carrier, Wi-Fi, Ethernet), with their source labels. Used by the
-     * Smart Auto DNS selector for the tunnel DNS forwarder; it never touches
-     * the SlowDNS tunnel resolver or server-side nameserver choice.
+     * Ordinary DNS servers supplied by the active non-VPN Android network
+     * (SIM/carrier or active Wi-Fi/Ethernet), with their source labels. Used
+     * by the Smart Auto DNS selector for the tunnel DNS forwarder; it never
+     * touches the SlowDNS tunnel resolver or server-side nameserver choice.
      */
     internal fun underlyingDnsServers(context: Context): List<ResolverCandidate> =
         underlyingNetworks(context).flatMap { net ->
@@ -1107,7 +1841,8 @@ object SlowDnsProbe {
     /**
      * Watch mobile data and Wi-Fi underlying network changes (LinkProperties,
      * DNS servers, default hand-offs, capability changes) and notify listeners
-     * when the non-VPN fingerprint changes, so resolver detection is retried.
+     * immediately when the active network or its DNS changes, so stale
+     * resolver cache entries are cleared and probes are restarted.
      */
     fun startNetworkMonitoring(context: Context) {
         synchronized(monitorLock) {
@@ -1115,25 +1850,61 @@ object SlowDnsProbe {
             val app = context.applicationContext
             val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             synchronized(trackedNetworksLock) { trackedNetworks.clear() }
+            // Seed the active underlying network before callbacks arrive so the
+            // first resolution never waits for a network update.
+            refreshActiveUnderlying(
+                app,
+                preferred = null,
+                allowSwitch = true,
+                reason = "initial active network",
+                notify = false
+            )
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     synchronized(trackedNetworksLock) { trackedNetworks.add(network) }
-                    notifyNetworkChanged(app, "underlying network available")
+                    refreshActiveUnderlying(
+                        app,
+                        preferred = network,
+                        allowSwitch = activeUnderlyingNetwork == null,
+                        reason = "underlying network available",
+                        notify = true
+                    )
                 }
 
                 override fun onLost(network: Network) {
                     synchronized(trackedNetworksLock) { trackedNetworks.remove(network) }
-                    notifyNetworkChanged(app, "underlying network lost")
+                    if (activeUnderlyingNetwork == network) activeUnderlyingNetwork = null
+                    refreshActiveUnderlying(
+                        app,
+                        preferred = null,
+                        allowSwitch = true,
+                        reason = "underlying network lost",
+                        notify = true
+                    )
                 }
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                     synchronized(trackedNetworksLock) { trackedNetworks.add(network) }
-                    notifyNetworkChanged(app, "underlying link/DNS changed")
+                    refreshActiveUnderlying(
+                        app,
+                        preferred = network,
+                        allowSwitch = false,
+                        reason = "underlying link/DNS changed",
+                        notify = true
+                    )
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                     synchronized(trackedNetworksLock) { trackedNetworks.add(network) }
-                    notifyNetworkChanged(app, "underlying capabilities changed")
+                    refreshActiveUnderlying(
+                        app,
+                        preferred = network,
+                        allowSwitch = networkCapabilities.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_VALIDATED
+                        ),
+                        reason = "underlying capabilities changed",
+                        notify = true
+                    )
                 }
             }
             val registered = runCatching {
@@ -1146,7 +1917,48 @@ object SlowDnsProbe {
             }.getOrDefault(false)
             if (!registered) return
             networkCallback = callback
-            lastNetworkFingerprint = networkFingerprint(app)
+            // Track the system default network too: with our VPN up the
+            // default may be the VPN, but before/after tun establishment the
+            // real mobile/Wi-Fi default is known immediately from this callback.
+            val defaultCb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    defaultNetwork = network
+                    refreshActiveUnderlying(
+                        app,
+                        preferred = network,
+                        allowSwitch = true,
+                        reason = "default network available",
+                        notify = true
+                    )
+                }
+
+                override fun onLost(network: Network) {
+                    if (defaultNetwork == network) defaultNetwork = null
+                    refreshActiveUnderlying(
+                        app,
+                        preferred = null,
+                        allowSwitch = true,
+                        reason = "default network lost",
+                        notify = true
+                    )
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    refreshActiveUnderlying(
+                        app,
+                        preferred = network,
+                        allowSwitch = false,
+                        reason = "default link/DNS changed",
+                        notify = true
+                    )
+                }
+            }
+            val defaultRegistered = runCatching {
+                cm.registerDefaultNetworkCallback(defaultCb)
+                true
+            }.getOrDefault(false)
+            if (defaultRegistered) defaultNetworkCallback = defaultCb
+            lastNetworkFingerprint = notificationKey(app)
             monitoringStarted = true
         }
     }
@@ -1154,25 +1966,30 @@ object SlowDnsProbe {
     fun stopNetworkMonitoring(context: Context) {
         synchronized(monitorLock) {
             val cb = networkCallback
+            val defaultCb = defaultNetworkCallback
             networkCallback = null
+            defaultNetworkCallback = null
             monitoringStarted = false
             lastNetworkFingerprint = null
+            activeUnderlyingNetwork = null
+            defaultNetwork = null
+            activeUnderlyingTransport = ""
+            lastActiveNetworkSignature = ""
             synchronized(trackedNetworksLock) { trackedNetworks.clear() }
-            if (cb != null) {
-                val cm = context.applicationContext
-                    .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                runCatching { cm?.unregisterNetworkCallback(cb) }
-            }
+            val cm = context.applicationContext
+                .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cb != null) runCatching { cm?.unregisterNetworkCallback(cb) }
+            if (defaultCb != null) runCatching { cm?.unregisterNetworkCallback(defaultCb) }
         }
         synchronized(hostCacheLock) { hostCache.clear() }
     }
 
     private fun notifyNetworkChanged(context: Context, reason: String) {
-        val fingerprint = networkFingerprint(context)
+        val key = notificationKey(context)
         synchronized(monitorLock) {
             if (!monitoringStarted) return
-            if (fingerprint == lastNetworkFingerprint) return
-            lastNetworkFingerprint = fingerprint
+            if (key == lastNetworkFingerprint) return
+            lastNetworkFingerprint = key
         }
         synchronized(hostCacheLock) { hostCache.clear() }
         for (listener in networkListeners) {
@@ -1181,41 +1998,173 @@ object SlowDnsProbe {
         }
     }
 
+    /**
+     * Bounded wait for the active underlying network (and, on cellular, for the
+     * carrier-advertised DNS servers) to be published by Android.
+     *
+     * A hand-off from Wi-Fi to mobile data, or a cold start right after the
+     * radio attaches, can run the resolver discovery while
+     * ConnectivityManager still reports "no default network" or a cellular
+     * network with an empty DNS list. The old code fell straight through to
+     * public fallbacks, so the fresh carrier resolver the user does have was
+     * never tried and the first connect after every hand-off was the slow,
+     * flaky one. This never blocks a connect for long and never invents a
+     * resolver: it only lets the real network state arrive.
+     */
+    private fun awaitUnderlyingNetwork(
+        context: Context,
+        signal: CancellationSignal?,
+        requireCarrierDns: Boolean
+    ) {
+        val startedAt = System.currentTimeMillis()
+        val deadline = startedAt + UNDERLYING_WAIT_MS
+        while (System.currentTimeMillis() < deadline) {
+            signal?.throwIfCancelled()
+            val before = underlyingNetworks(context)
+            val transport = activeUnderlyingTransport
+            val ready = before.isNotEmpty() &&
+                (!requireCarrierDns || transport != "cellular" ||
+                    before.any { it.transport == "cellular" && it.dnsServers.isNotEmpty() })
+            if (ready) {
+                val waited = System.currentTimeMillis() - startedAt
+                if (waited > 0L) {
+                    DiagnosticLog.stage(
+                        "SLOWDNS_UNDERLYING_READY",
+                        "waitedMs=$waited transport=${transport.ifBlank { "unknown" }} " +
+                            "networks=${describeUnderlyingNetworks(before)} " +
+                            "note=carrier-dns-published-before-discovery"
+                    )
+                }
+                return
+            }
+            runCatching {
+                refreshActiveUnderlying(
+                    context.applicationContext,
+                    preferred = null,
+                    allowSwitch = true,
+                    reason = "waiting for underlying network DNS",
+                    notify = true
+                )
+            }
+            val sleep = minOf(UNDERLYING_WAIT_STEP_MS, deadline - System.currentTimeMillis())
+            if (sleep <= 0L) break
+            try {
+                Thread.sleep(sleep)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+        }
+        DiagnosticLog.stage(
+            "SLOWDNS_UNDERLYING_LATE",
+            "waitedMs=${System.currentTimeMillis() - startedAt} " +
+                "transport=${activeUnderlyingTransport.ifBlank { "none" }} " +
+                "note=proceeding-with-public-fallbacks"
+        )
+    }
+
+    private fun notificationKey(context: Context): String =
+        networkFingerprint(context) + "|" +
+            (activeUnderlyingNetwork?.hashCode() ?: 0) + "|" + activeUnderlyingTransport
+
     /** Current non-VPN network fingerprint, used to scope persisted HC benchmark results. */
     internal fun currentNetworkFingerprint(context: Context): String = networkFingerprint(context)
 
+    /**
+     * Stable fingerprint for the ACTIVE non-VPN network: transport type +
+     * carrier/SIM identity where available + normalized active resolver set.
+     * Volatile network handles/interface names are excluded so a reconnect on
+     * the same carrier can keep its saved resolver, while Wi-Fi -> mobile data
+     * (or any DNS/transport change) always changes the fingerprint. On mobile
+     * data, stale Wi-Fi resolvers are not part of the underlying list.
+     */
     private fun networkFingerprint(context: Context): String {
         return try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return ""
-            val parts = mutableListOf<String>()
-            // Exclude VPN/TUN networks: our own tunnel must not look like a
-            // carrier/Wi-Fi change and cause a reconnect loop.
-            for (network in currentNetworks(cm).sortedBy { it.toString() }) {
-                val caps = cm.getNetworkCapabilities(network) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                val props = cm.getLinkProperties(network)
-                val dns = props?.dnsServers
-                    ?.mapNotNull { it.hostAddress }
-                    ?.sorted()
-                    ?.joinToString(",")
-                    ?: ""
-                val transports = buildList {
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("cell")
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("wifi")
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("eth")
-                }.joinToString("+").ifBlank { "other" }
-                // Validation state flips frequently on mobile networks and
-                // does not change which DNS resolver is usable, so it is not
-                // part of the resolver fingerprint. This prevents capability
-                // updates from being mistaken for a SIM/Wi-Fi change.
-                parts += "$network|${props?.interfaceName.orEmpty()}|$transports|$dns"
+            val simIdentity = runCatching {
+                val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                if (tm == null) "" else {
+                    val sim = tm.simOperator.orEmpty().trim().lowercase()
+                    val networkOp = tm.networkOperator.orEmpty().trim().lowercase()
+                    val simCountry = tm.simCountryIso.orEmpty().trim().lowercase()
+                    if (sim.isBlank() && networkOp.isBlank() && simCountry.isBlank()) ""
+                    else "sim:$sim/$networkOp/$simCountry"
+                }
+            }.getOrDefault("")
+            val networkParts = underlyingNetworks(context).map { net ->
+                val dns = net.dnsServers
+                    .mapNotNull { normalizeFingerprintResolver(it) }
+                    .distinct()
+                    .sorted()
+                    .joinToString(",")
+                "${net.transport}|$dns"
+            }.distinct().sorted()
+            if (networkParts.isEmpty()) return ""
+            if (simIdentity.isNotBlank()) {
+                (listOf(simIdentity) + networkParts).joinToString("\n")
+            } else {
+                networkParts.joinToString("\n")
             }
-            parts.sorted().joinToString("\n")
         } catch (_: Throwable) {
             ""
+        }
+    }
+
+    private fun normalizeFingerprintResolver(address: String?): String? {
+        val raw = address?.trim()?.lowercase()?.removePrefix("[")?.removeSuffix("]") ?: return null
+        if (raw.isBlank()) return null
+        // Link-local IPv6 carries an interface scope that is not stable across
+        // sessions and is not a usable recursive resolver identity.
+        if (raw.startsWith("fe80") || raw.contains("%")) return null
+        return raw
+    }
+
+    /**
+     * Android Private DNS (DoT) changes how the system resolver behaves on
+     * mobile/Wi-Fi while raw UDP probes still use the carrier/underlying
+     * resolver directly. Report the state (and warn when a hostname is pinned)
+     * so connection failures can be attributed correctly.
+     */
+    private fun logSlowDnsAttempt(
+        resolver: String,
+        type: DnsType,
+        mtu: Int,
+        check: TunnelCheck,
+        attempt: Int = 1,
+        attempts: Int = 1
+    ) {
+        DiagnosticLog.stage(
+            "SLOWDNS_ATTEMPT",
+            "resolver=$resolver type=${type.label} mtu=${mtu.coerceIn(512, 1400)} " +
+                "attempt=$attempt/$attempts result=${if (check.ok) "ok" else "fail"} " +
+                "rttMs=${check.latencyMs}" +
+                if (check.ok) "" else " detail=${check.detail}"
+        )
+    }
+
+    private fun warnPrivateDns(context: Context) {
+        if (privateDnsWarned) return
+        privateDnsWarned = true
+        val mode = runCatching {
+            Settings.Global.getString(context.contentResolver, "private_dns_mode")
+        }.getOrNull().orEmpty()
+        val specifier = runCatching {
+            Settings.Global.getString(context.contentResolver, "private_dns_specifier")
+        }.getOrNull().orEmpty()
+        if (mode.equals("hostname", ignoreCase = true) && specifier.isNotBlank()) {
+            DiagnosticLog.stage(
+                "PRIVATE_DNS_WARNING",
+                "mode=$mode specifier=$specifier note=Android Private DNS (DoT) is active; " +
+                    "SlowDNS uses explicit UDP resolver probes and does not rely on system DNS"
+            )
+            LogStore.warn(
+                "Android Private DNS is set to $specifier; SlowDNS uses direct UDP resolver " +
+                    "queries (not system DNS), but app DNS through the tunnel may be affected."
+            )
+        } else {
+            DiagnosticLog.stage(
+                "PRIVATE_DNS_STATUS",
+                "mode=${mode.ifBlank { "opportunistic/default" }}"
+            )
         }
     }
 
@@ -1238,7 +2187,7 @@ object SlowDnsProbe {
         resolver: String,
         name: String,
         qtype: Int,
-        timeoutMs: Int = 1500,
+        timeoutMs: Int = SlowDnsNetworkPolicy.DNS_PROBE_TIMEOUT_MS,
         signal: CancellationSignal? = null,
         network: Network? = null,
         networkLabel: String = ""
@@ -1247,6 +2196,9 @@ object SlowDnsProbe {
         val started = System.nanoTime()
         val hp = SlowDnsSupport.parseHostPort(resolver)
             ?: return DnsAnswer(false, -1, 0, 0, "invalid resolver address")
+        if (SlowDnsNetworkPolicy.isUnusableProbeAddress(hp.host)) {
+            return DnsAnswer(false, -1, 0, 0, "unusable probe address ${hp.host}")
+        }
         if (!isIpLiteralHost(hp.host)) {
             return DnsAnswer(
                 false, -1, 0, 0,
@@ -1260,31 +2212,70 @@ object SlowDnsProbe {
                 ?: return DnsAnswer(false, -1, 0, 0, "invalid resolver IP ${hp.host}")
             val id = Random.nextInt(0, 65536)
             val packet = buildQuery(id, name, qtype)
-            val s = DatagramSocket()
+            val isV6 = address is Inet6Address
+            // Create an unconnected socket for the matching family so a dual
+            // stack default can never pick the wrong source address, then
+            // protect() it from the VPN and pin it to the active non-VPN
+            // Android Network before any datagram is sent.
+            val s = DatagramSocket(null).apply {
+                bind(InetSocketAddress(InetAddress.getByName(if (isV6) "::" else "0.0.0.0"), 0))
+            }
             socket = s
             // VpnService.protect removes the socket from our VPN routing table;
             // Network.bindSocket pins it to the selected underlying non-VPN
             // mobile/Wi-Fi network. Both are best-effort at this layer so a
             // missing VPN service does not break the standalone probe UI.
             val protectedOk = runCatching { socketProtector?.invoke(s) }.getOrNull()
-            if (network != null) {
+            val strict = signal != null && hcProbeSignals.contains(signal)
+            val bindNetwork = network ?: activeUnderlyingNetwork
+            if (strict) check(protectedOk != false && bindNetwork != null && bindNetwork == selectedNetwork()) {
+                "No matching Android network for HC DNS probe"
+            }
+            val bindLabel = networkLabel.ifBlank {
+                if (bindNetwork != null && bindNetwork == activeUnderlyingNetwork) {
+                    activeUnderlyingTransport.ifBlank { "active" }
+                } else ""
+            }
+            if (bindNetwork != null) {
                 try {
-                    network.bindSocket(s)
+                    bindNetwork.bindSocket(s)
                 } catch (t: Throwable) {
-                    return DnsAnswer(
-                        false, -1, 0,
-                        (System.nanoTime() - started) / 1_000_000L,
-                        "bind to underlying network $networkLabel failed: ${t.message ?: t.javaClass.simpleName}"
+                    val reason = t.message ?: t.javaClass.simpleName
+                    if (strict || protectedOk == false) {
+                        // Without protect() the default route may be our own
+                        // VPN, which would loop the probe back into the tunnel.
+                        return DnsAnswer(
+                            false, -1, 0,
+                            (System.nanoTime() - started) / 1_000_000L,
+                            "bind to underlying network ${bindLabel.ifBlank { "active" }} failed: $reason"
+                        )
+                    }
+                    // The socket is excluded from our VPN routing table, so the
+                    // default route is the real underlying mobile/Wi-Fi path.
+                    LogStore.warn(
+                        "SlowDNS: could not bind DNS probe socket to ${bindLabel.ifBlank { "active" }} " +
+                            "network ($reason); using protected default route"
+                    )
+                    DiagnosticLog.stage(
+                        "SLOWDNS_BIND_FALLBACK",
+                        "resolver=$resolver network=${bindLabel.ifBlank { "active" }} reason=$reason"
                     )
                 }
             }
             if (protectedOk == false) {
                 LogStore.warn("SlowDNS: VpnService.protect returned false for DNS probe socket")
             }
+            DiagnosticLog.stage(
+                "SLOWDNS_BINDING_CHECK",
+                "resolver=$resolver local=${runCatching { s.localAddress?.hostAddress }.getOrNull() ?: "?"} " +
+                    "network=${bindLabel.ifBlank { "default" }} bound=${bindNetwork != null} " +
+                    "protected=${protectedOk != false}"
+            )
             val closeSocket: () -> Unit = { runCatching { s.close() } }
             closeOnCancel = closeSocket
             signal?.onCancel(closeSocket)
             s.soTimeout = timeoutMs
+            if (strict) check(bindNetwork == selectedNetwork()) { "HC network changed before DNS probe" }
             s.send(DatagramPacket(packet, packet.size, InetSocketAddress(address, hp.port)))
             val buffer = ByteArray(4096)
             val response = DatagramPacket(buffer, buffer.size)
@@ -1403,6 +2394,74 @@ object SlowDnsProbe {
         return result.toList()
     }
 
+    /**
+     * Bounded resolver-liveness check used before any tunnel work.
+     *
+     * Mobile carrier paths silently drop UDP/53 datagrams, so one short
+     * datagram per resolver is not proof that the resolver is dead. This tries
+     * the preferred query type first, then A and TXT, each with a 2 s ACK
+     * timeout and one resend, under a per-resolver deadline so a blackholed
+     * resolver costs at most [SlowDnsNetworkPolicy.DNS_PROBE_TIMEOUT_MS] x
+     * attempts x query types, never an open-ended wait.
+     */
+    private fun probeResolverLiveness(
+        resolver: String,
+        domain: String,
+        preferredQtype: Int,
+        signal: CancellationSignal?,
+        network: Network?,
+        networkLabel: String,
+        transport: String
+    ): DnsAnswer {
+        val name = probeName(domain)
+        val qtypes = LinkedHashSet<Int>().apply {
+            add(preferredQtype)
+            SlowDnsNetworkPolicy.DNS_PROBE_QTYPES.forEach { add(it) }
+        }
+        val deadline = System.nanoTime() + DNS_PROBE_RESOLVER_BUDGET_MS * 1_000_000L
+        var last = DnsAnswer(false, -1, 0, 0, "no attempt")
+        for (qtype in qtypes) {
+            signal?.throwIfCancelled()
+            val remainingMs = (deadline - System.nanoTime()) / 1_000_000L
+            if (remainingMs <= 0L) break
+            val timeout = minOf(DNS_QUERY_TIMEOUT_MS.toLong(), remainingMs).toInt()
+                .coerceAtLeast(400)
+            // Never start a retry that cannot finish inside this resolver's
+            // budget: the whole liveness phase stays bounded.
+            val attempts = if (remainingMs >= timeout * 2L) RESOLVER_QUERY_ATTEMPTS else 1
+            val answer = queryWithRetry(
+                resolver,
+                name,
+                qtype,
+                timeout,
+                attempts,
+                signal,
+                network,
+                networkLabel
+            )
+            last = answer
+            DiagnosticLog.stage(
+                "SLOWDNS_RESOLVER_PROBE",
+                "resolver=$resolver network=${networkLabel.ifBlank { "active" }} " +
+                    "transport=${transport.ifBlank { "unknown" }} qtype=$qtype " +
+                    "result=${if (answer.ok) "ok" else "fail"} rttMs=${answer.latencyMs} " +
+                    "detail=${answer.detail}" +
+                    // This probe only proves the resolver answered on UDP/53.
+                    // It says nothing about whether the DNS tunnel itself can
+                    // carry a stream (a live resolver can still be unable to
+                    // reach the authoritative tunnel server), so label it so a
+                    // later bridge EOF is not read as contradicting this line.
+                    if (answer.ok) " scope=liveness-only" else ""
+            )
+            if (answer.ok) return answer
+        }
+        return last
+    }
+
+    /** True when the monotonic budget starting at [startNanos] is spent. */
+    private fun budgetSpent(startNanos: Long, budgetMs: Long): Boolean =
+        (System.nanoTime() - startNanos) / 1_000_000L >= budgetMs
+
     private fun queryWithRetry(
         resolver: String,
         name: String,
@@ -1500,7 +2559,9 @@ object SlowDnsProbe {
         timeoutMs: Int,
         dnsType: DnsType,
         expectXray: Boolean,
-        signal: CancellationSignal? = null
+        signal: CancellationSignal? = null,
+        onProof: ((TunnelCheck) -> Unit)? = null,
+        probePorts: MutableSet<Int>? = null
     ): TunnelCheck {
         signal?.throwIfCancelled()
         val started = System.currentTimeMillis()
@@ -1523,12 +2584,24 @@ object SlowDnsProbe {
         var reader: Thread? = null
         var socket: Socket? = null
         var cancelProcess: (() -> Unit)? = null
+        var broker: AndroidBoundUdpSocketBroker? = null
         val output = StringBuilder()
         try {
-            val localPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            // A native client binds after the temporary ServerSocket closes. Do
+            // not let a slow-starting sibling claim the same ephemeral port.
+            val localPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { first ->
+                if (probePorts == null || probePorts.add(first.localPort)) first.localPort
+                else ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+            }
             val args = if (hc) {
+                startNetworkMonitoring(context)
+                val network = checkNotNull(selectedNetwork()) { "No underlying network for HC probe" }
+                val host = requireNotNull(SlowDnsSupport.parseHostPort(resolver)).host
+                require(isIpLiteralHost(host) && dnsType.hcSupported)
+                broker = AndroidBoundUdpSocketBroker(network, host.contains(':'), "HC probe")
                 listOf(
                     binary,
+                    "-android-socket", broker.address,
                     "-hc",
                     "-udp", resolver,
                     "-type", dnsType.hcArg,
@@ -1550,12 +2623,14 @@ object SlowDnsProbe {
             val pb = ProcessBuilder(args)
                 .redirectErrorStream(true)
                 .directory(File(context.filesDir, "slowdns").apply { mkdirs() })
+            signal?.throwIfCancelled()
             val p = try {
                 pb.start()
             } catch (t: Throwable) {
                 return TunnelCheck(false, System.currentTimeMillis() - started, "could not start dnstt: ${t.message}")
             }
             process = p
+            broker?.start(p)
             val destroyOnCancel: () -> Unit = { runCatching { p.destroy() } }
             cancelProcess = destroyOnCancel
             signal?.onCancel(destroyOnCancel)
@@ -1574,10 +2649,10 @@ object SlowDnsProbe {
                 }
             }, "dnstt-probe-out").apply { isDaemon = true; start() }
 
-            val deadline = System.currentTimeMillis() + timeoutMs
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.toLong())
             // Wait for the local endpoint to accept, then prove the far end of
             // the tunnel actually answers.
-            while (System.currentTimeMillis() < deadline && p.isAlive) {
+            while (System.nanoTime() < deadline && p.isAlive) {
                 signal?.throwIfCancelled()
                 val s = Socket()
                 socket = s
@@ -1585,10 +2660,16 @@ object SlowDnsProbe {
                 signal?.onCancel(closeOnCancel)
                 try {
                     s.connect(InetSocketAddress("127.0.0.1", localPort), 250)
-                    val remaining = maxOf(250, (deadline - System.currentTimeMillis()).toInt())
+                    val remaining = maxOf(250, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).toInt())
                     s.soTimeout = remaining
                     if (expectXray) {
-                        val proof = probeXrayThroughTunnel(s, profile, remaining)
+                        // Publish a completed handshake before TLS close can
+                        // delay this client behind the other attempt.
+                        val proof = probeXrayThroughTunnel(s, profile, remaining) { detail ->
+                            if (signal?.isCancelled != true) {
+                                onProof?.invoke(TunnelCheck(true, System.currentTimeMillis() - started, detail))
+                            }
+                        }
                         if (proof != null) {
                             signal?.throwIfCancelled()
                             socket = s
@@ -1616,7 +2697,7 @@ object SlowDnsProbe {
                                     true,
                                     System.currentTimeMillis() - started,
                                     text.trim()
-                                )
+                                ).also { onProof?.invoke(it) }
                             }
                             s.close()
                             return TunnelCheck(
@@ -1634,7 +2715,8 @@ object SlowDnsProbe {
                 } finally {
                     signal?.removeOnCancel(closeOnCancel)
                 }
-                if (System.currentTimeMillis() >= deadline) break
+                signal?.throwIfCancelled()
+                if (System.nanoTime() >= deadline) break
                 Thread.sleep(120)
             }
             signal?.throwIfCancelled()
@@ -1658,48 +2740,64 @@ object SlowDnsProbe {
             )
         } finally {
             cancelProcess?.let { signal?.removeOnCancel(it) }
+            broker?.close()
             runCatching { socket?.close() }
             val p = process
             if (p != null) {
                 runCatching { p.destroy() }
-                runCatching { if (!p.waitFor(400, TimeUnit.MILLISECONDS)) p.destroyForcibly() }
+                if (!runCatching { p.waitFor(400, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
+                    runCatching { p.destroyForcibly() }
+                }
                 runCatching { p.waitFor(400, TimeUnit.MILLISECONDS) }
+                if (onProof != null && p.isAlive) {
+                    runCatching { p.destroyForcibly(); p.waitFor(400, TimeUnit.MILLISECONDS) }
+                }
                 runCatching { p.inputStream.close() }
+                if (onProof != null) {
+                    runCatching { p.outputStream.close() }
+                    runCatching { p.errorStream.close() }
+                }
             }
             val r = reader
             if (r != null && r !== Thread.currentThread()) runCatching { r.join(500) }
+            if (onProof != null && p?.isAlive == true) throw HcProbeHedge.CleanupFailure()
         }
     }
 
-    /**
-     * Real HC tunnel check for one record type with the measured 10 s budget
-     * and one retry on failure. Retries are skipped when the caller cancelled.
-     */
-    internal fun probeHcType(
+    private fun TunnelCheck.selection(type: DnsType, failures: List<String>): TypeSelection {
+        val proof = checkNotNull(path)
+        return TypeSelection(type, latencyMs, detail, failures, proof.mtu, proof.candidate)
+    }
+
+    /** Race two distinct disposable paths, keeping both clients on the selected Android network. */
+    private fun probeHcType(
         context: Context,
         profile: Profile,
-        resolver: String,
+        group: ProbeGroup,
+        mtus: List<Int>,
         candidate: DnsType,
         signal: CancellationSignal?
     ): TunnelCheck {
-        var attempt = 1
-        while (true) {
-            signal?.throwIfCancelled()
-            val check = if (profile.protocol.usesXray) {
-                testXrayTunnel(
-                    context, profile, resolver, HC_TYPE_TUNNEL_TIMEOUT_MS, candidate, signal
-                )
-            } else {
-                testTunnel(
-                    context, profile, resolver, HC_TYPE_TUNNEL_TIMEOUT_MS, candidate, signal
-                )
-            }
-            if (check.ok || attempt >= HC_PROBE_ATTEMPTS) return check
-            LogStore.info(
-                "DNSTT auto: HC ${candidate.label} probe attempt $attempt failed via $resolver " +
-                    "(${check.detail}); retrying once"
+        val ports = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+        return group.paths.probe(group.primary, group.remaining, candidate, mtus, signal) { path, attempt, child, accept ->
+            val resolver = path.candidate.address
+            child.throwIfCancelled()
+            if (path.candidate.network != selectedNetwork()) throw ConnectionCancelledException()
+            DiagnosticLog.stage("SLOWDNS_PATH_START", "resolver=$resolver source=${path.candidate.source} " +
+                "type=${candidate.label} mtu=${path.mtu} attempt=$attempt")
+            val check = probeTunnel(
+                context, profile.copy(mtu = path.mtu), resolver, HC_TYPE_TUNNEL_TIMEOUT_MS, candidate,
+                expectXray = profile.protocol.usesXray, signal = child,
+                onProof = accept, probePorts = ports
             )
-            attempt++
+            DiagnosticLog.stage(
+                "SLOWDNS_ATTEMPT",
+                "resolver=$resolver type=${candidate.label} " +
+                    "mtu=${path.mtu} attempt=$attempt/$HC_PROBE_ATTEMPTS " +
+                    "result=${if (check.ok) "ok" else "fail"} rttMs=${check.latencyMs}" +
+                    if (check.ok) "" else " detail=${check.detail}"
+            )
+            check
         }
     }
 
@@ -1742,7 +2840,9 @@ object SlowDnsProbe {
         return value.matches(Regex("^\\d{1,3}(\\.\\d{1,3}){3}$"))
     }
 
-    private fun probeXrayThroughTunnel(socket: Socket, profile: Profile, timeoutMs: Int): String? {
+    private fun probeXrayThroughTunnel(
+        socket: Socket, profile: Profile, timeoutMs: Int, onReply: (String) -> Unit
+    ): String? {
         val host = profile.sni.trim().ifBlank {
             profile.server.trim().ifBlank { profile.dnsDomain.trim() }
         }
@@ -1757,7 +2857,7 @@ object SlowDnsProbe {
                 if (n > 0) {
                     val line = String(buf, 0, n, Charsets.US_ASCII).lineSequence().firstOrNull()
                         ?.take(80)?.trim().orEmpty()
-                    "HTTP reply: $line"
+                    "HTTP reply: $line".also(onReply)
                 } else {
                     null
                 }
@@ -1787,7 +2887,7 @@ object SlowDnsProbe {
             }
             ssl.startHandshake()
             val session = ssl.session
-            "TLS ${session.protocol} ${session.cipherSuite}"
+            "TLS ${session.protocol} ${session.cipherSuite}".also(onReply)
         } catch (_: Throwable) {
             null
         } finally {

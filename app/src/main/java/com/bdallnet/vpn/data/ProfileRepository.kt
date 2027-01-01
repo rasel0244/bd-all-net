@@ -114,7 +114,41 @@ object ProfileRepository {
         load()
         val outcome = VdnsImporter.merge(parsed, _profiles.value)
         if (outcome.added.isNotEmpty()) {
-            val list = _profiles.value + outcome.added
+            var list = _profiles.value + outcome.added
+            // Refresh a stale active card when an updated account for the same
+            // server endpoint is imported. Without this, re-importing a fresh
+            // account card with a new UUID/password leaves the old stale card
+            // active and the UI keeps showing its old name/expiry metadata.
+            val active = _profiles.value.firstOrNull { it.id == _activeId.value }
+            if (active != null && !active.locked) {
+                val replacement = outcome.added.firstOrNull { candidate ->
+                    candidate.protocol == active.protocol &&
+                        candidate.server.trim().equals(active.server.trim(), true) &&
+                        candidate.port == active.port &&
+                        candidate.wsPath.trim() == active.wsPath.trim() &&
+                        candidate.wsHost.trim().equals(active.wsHost.trim(), true) &&
+                        candidate.dnsDomain.trim().equals(active.dnsDomain.trim(), true) &&
+                        (candidate.uuid.trim() != active.uuid.trim() ||
+                            candidate.password != active.password ||
+                            candidate.publicKey.trim() != active.publicKey.trim())
+                }
+                if (replacement != null) {
+                    list = list.map { existing ->
+                        if (existing.id != active.id) existing
+                        else replacement.copy(id = active.id,
+                            dnsDomain = active.dnsDomain, publicKey = active.publicKey,
+                            resolver = active.resolver, resolverMode = active.resolverMode,
+                            slowDnsEnabled = active.slowDnsEnabled, dnsType = active.dnsType,
+                            multiplex = active.multiplex,
+                            hcMode = active.hcMode, mtu = active.mtu,
+                            sshPayload = active.sshPayload, sshProxy = active.sshProxy, sshOptions = active.sshOptions)
+                    }
+                    _profiles.value = list
+                    setActive(active.id)
+                    persist(list)
+                    return outcome
+                }
+            }
             _profiles.value = list
             if (_activeId.value == null) setActive(outcome.added.first().id)
             persist(list)
@@ -203,6 +237,8 @@ object ProfileRepository {
      */
     private fun serverConfigurationKey(profile: Profile): String = listOf(
         profile.protocol.name,
+        profile.slowDnsOn.toString(), profile.sshPayload, profile.sshProxy,
+        profile.proxyOn.toString(), profile.sshOptions.username, profile.sshOptions.password, profile.sshOptions.payloadEnabled.toString(),
         profile.server.trim().lowercase(Locale.ROOT),
         profile.port.toString(),
         profile.uuid.trim().lowercase(Locale.ROOT),

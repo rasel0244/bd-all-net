@@ -109,6 +109,7 @@ fun HomeScreen(
     val reconnecting = VpnStatus.reconnecting.collectAsState()
     val reconnectAttempt = VpnStatus.reconnectAttempt.collectAsState()
     val reconnectMessage = VpnStatus.reconnectMessage.collectAsState()
+    val tunnelPingMs = VpnStatus.tunnelPingMs.collectAsState()
     val waitingForNetwork = VpnStatus.waitingForNetwork.collectAsState()
 
     val connected = phase == VpnPhase.CONNECTED
@@ -143,12 +144,7 @@ fun HomeScreen(
     }
     val statusDetail = when (phase) {
         VpnPhase.CONNECTED -> when (connectivity.value) {
-            ConnectivityState.ONLINE ->
-                if (connectivityProbes.value > 1) {
-                    "Internet OK • ${connectivityLatency.value} ms • jitter ${connectivityJitter.value} ms • loss ${connectivityLoss.value}% • Tap to disconnect"
-                } else {
-                    "Internet OK • ${connectivityLatency.value} ms • Tap to disconnect"
-                }
+            ConnectivityState.ONLINE -> "Internet OK • Tap to disconnect"
             ConnectivityState.OFFLINE ->
                 reconnectMessage.value.ifBlank { "No internet response — reconnecting automatically" }
             ConnectivityState.CHECKING -> "Verifying internet connection…"
@@ -236,6 +232,19 @@ fun HomeScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 18.dp)
             )
+
+            if (connected || connecting) {
+                Spacer(Modifier.height(8.dp))
+                val pingValue = tunnelPingMs.value
+                Text(
+                    text = if (connected && pingValue > 0L) "Ping: $pingValue ms" else "Ping: --",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (connected && pingValue > 0L) BdColors.Teal else BdColors.InkSoft,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
             if (connected) {
                 Spacer(Modifier.height(12.dp))

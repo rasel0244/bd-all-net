@@ -25,7 +25,7 @@ object ReconnectPolicy {
     const val FAST_RECHECK_MS = 1_500L
     /** Cheap in-process health check spacing while CONNECTED. */
     const val STRUCTURAL_CHECK_INTERVAL_MS = 1_000L
-    const val NETWORK_VERIFY_DEBOUNCE_MS = 1_000L
+    const val NETWORK_VERIFY_DEBOUNCE_MS = 400L
 
     /** Normal periodic probe failure threshold (no network event). */
     const val VERIFY_FAILURES_BEFORE_RECONNECT = 3

@@ -1,6 +1,11 @@
 package com.bdallnet.vpn.ui
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -17,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -77,11 +83,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.bdallnet.vpn.core.SlowDnsProbe
 import com.bdallnet.vpn.data.BackupManager
+import com.bdallnet.vpn.data.LinkImporter
 import com.bdallnet.vpn.data.BackupSecurityMode
 import com.bdallnet.vpn.data.ProfileRepository
 import com.bdallnet.vpn.model.DnsType
 import com.bdallnet.vpn.model.Profile
 import com.bdallnet.vpn.model.Protocol
+import com.bdallnet.vpn.model.ProtocolDrafts
 import com.bdallnet.vpn.model.ResolverMode
 import com.bdallnet.vpn.ui.theme.BdColors
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +111,7 @@ fun ServersScreen(
     onImportText: (String) -> Unit = {},
     onExportUri: (Uri, String, BackupSecurityMode, String?, String) -> Unit = { _, _, _, _, _ -> }
 ) {
+    val context = LocalContext.current
     var editing by remember { mutableStateOf<Profile?>(null) }
     var creating by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Profile?>(null) }
@@ -135,6 +144,19 @@ fun ServersScreen(
         }
     }
 
+    if (creating || editing != null) {
+        ProfileEditorDialog(
+            initial = editing,
+            onDismiss = { creating = false; editing = null },
+            onSave = { profile ->
+                ProfileRepository.upsert(profile)
+                creating = false
+                editing = null
+            }
+        )
+        return
+    }
+
     Column(Modifier.fillMaxSize()) {
         AppHeader(
             title = "Servers",
@@ -165,7 +187,7 @@ fun ServersScreen(
             backgroundColor = if (importing) BdColors.TealDeep else BdColors.Teal,
             onClick = {
                 onDismissImportNotice()
-                importLauncher.launch(arrayOf("*/*"))
+                launchDocumentPicker(context) { importLauncher.launch(arrayOf("*/*")) }
             }
         )
 
@@ -268,27 +290,6 @@ fun ServersScreen(
         }
     }
 
-    if (creating) {
-        ProfileEditorDialog(
-            initial = null,
-            onDismiss = { creating = false },
-            onSave = { profile ->
-                ProfileRepository.upsert(profile)
-                creating = false
-            }
-        )
-    }
-    val edit = editing
-    if (edit != null) {
-        ProfileEditorDialog(
-            initial = edit,
-            onDismiss = { editing = null },
-            onSave = { profile ->
-                ProfileRepository.upsert(profile)
-                editing = null
-            }
-        )
-    }
     if (pasteOpen) {
         PasteLinkDialog(
             onDismiss = { pasteOpen = false },
@@ -308,7 +309,10 @@ fun ServersScreen(
                 pendingExportMode = mode
                 pendingExportHardwareId = hardwareId
                 pendingExportFileName = fileName
-                exportLauncher.launch(fileName)
+                if (!launchDocumentPicker(context) { exportLauncher.launch(fileName) }) {
+                    pendingExportPassword = null
+                    pendingExportHardwareId = null
+                }
             }
         )
     }
@@ -998,8 +1002,10 @@ fun ProfileEditorDialog(
     onDismiss: () -> Unit,
     onSave: (Profile) -> Unit
 ) {
-    val initialProfile = remember { initial ?: Profile(multiplex = false) }
+    val context = LocalContext.current
+    val initialProfile = remember { initial ?: Profile() }
     var draft by remember { mutableStateOf(initialProfile) }
+    val drafts = remember { ProtocolDrafts() }
     var error by remember { mutableStateOf<String?>(null) }
     // Raw editable text for derived numeric fields so the exact user-entered
     // value is displayed and committed without snap-back or rounding.
@@ -1008,230 +1014,341 @@ fun ProfileEditorDialog(
     var expiryDaysText by remember { mutableStateOf(initialExpiryDays(initial)) }
     var expiryEdited by remember { mutableStateOf(false) }
     val isNew = initial == null
-    // Every shipped protocol remains creatable and editable: VLESS, VMess,
-    // Trojan, SSH and SlowDNS.
-    val protocolOptions = Protocol.entries.toList()
+    val protocolOptions = listOf(Protocol.VLESS, Protocol.VMESS, Protocol.TROJAN, Protocol.SSH)
 
     fun update(block: Profile.() -> Profile) {
         draft = draft.block()
         error = null
     }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(26.dp),
-            color = Color(0xFFF3F2F7),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                Modifier
-                    .heightIn(max = 640.dp)
-                    .verticalScroll(rememberScrollState())
-                    .padding(22.dp)
-            ) {
-                Text(
-                    if (isNew) "Add server" else "Edit server",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = BdColors.Ink
-                )
-                Spacer(Modifier.height(16.dp))
-
-                val slowDnsApplicable = draft.protocol == Protocol.VLESS ||
-                    draft.protocol == Protocol.VMESS || draft.protocol == Protocol.SLOWDNS
-                if (slowDnsApplicable) {
-                    SectionHeader("SlowDNS")
-                    SlowDnsTypeRow(draft.dnsType, draft.hcMode)
-                    Spacer(Modifier.height(10.dp))
-                    SlowDnsSettingsFields(draft, ::update)
-                    if (draft.protocol.usesXray) {
-                        Text(
-                            "Leave Nameserver and Public Key empty to connect directly without SlowDNS.",
-                            fontSize = 12.sp,
-                            color = BdColors.InkSoft,
-                            modifier = Modifier.padding(start = 4.dp, bottom = 10.dp)
-                        )
-                    }
-                    Spacer(Modifier.height(6.dp))
-                }
-
-                SectionHeader("Server protocol")
-                var protocolMenu by remember { mutableStateOf(false) }
-                ExposedDropdownMenuBox(expanded = protocolMenu, onExpandedChange = { protocolMenu = it }) {
-                    OutlinedTextField(
-                        value = draft.protocol.label,
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("Protocol") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = protocolMenu) },
-                        modifier = Modifier
-                            .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                            .fillMaxWidth(),
-                        colors = editorFieldColors()
-                    )
-                    ExposedDropdownMenu(
-                        expanded = protocolMenu,
-                        onDismissRequest = { protocolMenu = false }
-                    ) {
-                        protocolOptions.forEach { protocol ->
-                            DropdownMenuItem(
-                                text = { Text(protocol.label) },
-                                onClick = {
-                                    draft = draft.copy(
-                                        protocol = protocol,
-                                        port = protocol.defaultPort,
-                                        security = if (protocol.usesSsh) "none" else "tls"
-                                    )
-                                    portText = protocol.defaultPort.toString()
+    var imported by remember { mutableStateOf(false) }
+    var dnsExpanded by remember { mutableStateOf(false) }
+    BackHandler(onBack = onDismiss)
+    Surface(Modifier.fillMaxSize().imePadding(), color = Color.White, shape = RoundedCornerShape(16.dp)) {
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (isNew) "Add server" else "Edit server", fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold, color = BdColors.Ink, modifier = Modifier.weight(1f))
+                IconButton(onClick = onDismiss) { Icon(Icons.Outlined.Close, "Close") }
+            }
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                if (!draft.protocol.usesSsh) {
+                    Surface(shape = RoundedCornerShape(9.dp), border = BorderStroke(1.dp, BdColors.Stroke), color = Color.White) {
+                        Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.ContentPaste, null, Modifier.background(BdColors.TealSoft,
+                                RoundedCornerShape(8.dp)).padding(7.dp), tint = BdColors.TealDeep)
+                            Column(Modifier.weight(1f).padding(horizontal = 9.dp)) {
+                                Caption("Clipboard Paste")
+                                Text("Paste VLESS / VMess / Trojan / SSH link from clipboard to add server",
+                                    fontSize = 11.sp, lineHeight = 15.sp, color = BdColors.Ink)
+                            }
+                            Surface(onClick = {
+                                imported = false
+                                try {
+                                    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                                    val text = clipboard?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                                    val link = LinkImporter.parseForEditor(text).profiles.first {
+                                        it.protocol.usesXray || it.protocol == Protocol.SSH
+                                    }
+                                    draft = drafts.paste(draft, link)
+                                    dnsExpanded = !draft.protocol.usesSsh
+                                    portText = draft.port.toString()
+                                    alterIdText = draft.alterId.toString()
                                     error = null
-                                    protocolMenu = false
+                                    imported = true
+                                } catch (_: Exception) {
+                                    error = "Copy a supported VLESS, VMess, Trojan or SSH link first."
                                 }
-                            )
+                            }, shape = RoundedCornerShape(7.dp), color = BdColors.TealDeep) {
+                                Text("PASTE", Modifier.padding(11.dp), color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    if (imported) {
+                        Spacer(Modifier.height(10.dp))
+                        Surface(color = BdColors.TealSoft, shape = RoundedCornerShape(8.dp), border = BorderStroke(1.dp, BdColors.TealBright)) {
+                            Row(Modifier.padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Outlined.CheckCircle, null, tint = BdColors.Teal)
+                                Column(Modifier.weight(1f).padding(8.dp)) {
+                                    Caption("Link detected and imported")
+                                    Text("Server information imported successfully", fontSize = 11.sp, color = BdColors.TealDeep)
+                                }
+                                IconButton(onClick = { imported = false }) { Icon(Icons.Outlined.Close, "Dismiss") }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                }
+                SectionHeader("SlowDNS")
+                val on = draft.slowDnsOn
+                Surface(shape = RoundedCornerShape(9.dp), border = BorderStroke(1.dp, BdColors.Teal),
+                    color = if (on) Color(0xFFF3FAF8) else Color.White) {
+                    Row(Modifier.fillMaxWidth().padding(9.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.VerifiedUser, null, tint = if (on) BdColors.TealDeep else BdColors.Ink)
+                        Column(Modifier.weight(1f).clickable(enabled = on && draft.protocol.usesSsh) {
+                            dnsExpanded = !dnsExpanded
+                        }.padding(horizontal = 10.dp)) {
+                            Caption(if (on) "SlowDNS is ON" else "SlowDNS is OFF")
+                            Text(if (on) "Resolver, DNS Type, Nameserver and Public Key will be used as you set."
+                                else "Use SlowDNS transport for this server", fontSize = 11.sp, lineHeight = 15.sp, color = BdColors.Ink)
+                        }
+                        if (on && draft.protocol.usesSsh) IconButton(onClick = { dnsExpanded = !dnsExpanded }) {
+                            Icon(if (dnsExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, "DNS settings")
+                        }
+                        Switch(checked = on, onCheckedChange = { dnsExpanded = true; update { toggleSlowDns(it) } },
+                            colors = androidx.compose.material3.SwitchDefaults.colors(checkedTrackColor = BdColors.TealDeep))
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                if (draft.showDnsFields(dnsExpanded)) SlowDnsSettingsFields(draft, ::update)
+                if (!draft.protocol.usesSsh) Caption("Protocol")
+                Row(Modifier.fillMaxWidth()) {
+                    protocolOptions.forEach { protocol ->
+                        val selected = draft.protocol == protocol || (protocol == Protocol.SSH && draft.protocol.usesSsh)
+                        Surface(onClick = {
+                            if (!selected) {
+                                draft = drafts.select(draft, protocol)
+                                portText = draft.port.takeIf { it != 0 }?.toString().orEmpty()
+                                alterIdText = draft.alterId.toString()
+                                dnsExpanded = !protocol.usesSsh
+                                imported = false
+                                error = null
+                            }
+                        }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, if (selected) BdColors.TealDeep else BdColors.Stroke),
+                            color = if (selected) BdColors.TealDeep else Color.White) {
+                            Text(protocol.label, Modifier.padding(vertical = 12.dp), textAlign = TextAlign.Center,
+                                color = if (selected) Color.White else BdColors.Ink, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
-
-                Field("Profile name", draft.name) { update { copy(name = it) } }
-                Field(
-                    if (draft.protocol == Protocol.SLOWDNS) "Server IP / host" else "Server address",
-                    draft.server,
-                    KeyboardType.Uri
-                ) { update { copy(server = it) } }
-                Field("Port", portText, KeyboardType.Number, digitsOnly = true) { value ->
-                    portText = value
-                    update { copy(port = value.toIntOrNull() ?: 0) }
-                }
-
-                when (draft.protocol) {
-                    Protocol.VLESS, Protocol.VMESS -> {
-                        Field("UUID", draft.uuid) { update { copy(uuid = it) } }
-                        if (draft.protocol == Protocol.VLESS) {
-                            Field("VLESS encryption (none or mlkem…)", draft.vlessEncryption) {
-                                update { copy(vlessEncryption = it) }
-                            }
+                Spacer(Modifier.height(12.dp))
+                androidx.compose.runtime.key(if (draft.protocol.usesSsh) Protocol.SSH else draft.protocol) {
+                    if (draft.protocol.usesSsh) {
+                        SshSettings(draft, portText, { portText = it }, ::update)
+                    }
+                    Field("Profile name", draft.name) { update { copy(name = it) } }
+                    if (draft.protocol.usesXray) {
+                        SectionHeader("${draft.protocol.label} Settings")
+                        Field(
+                            "Server address",
+                            draft.server,
+                            KeyboardType.Uri
+                        ) { update { copy(server = it) } }
+                        Field("Port", portText, KeyboardType.Number, digitsOnly = true) { value ->
+                            portText = value
+                            update { copy(port = value.toIntOrNull() ?: 0) }
                         }
-                        if (draft.protocol == Protocol.VMESS) {
-                            Field(
-                                "Alter ID",
-                                alterIdText,
-                                KeyboardType.Number,
-                                digitsOnly = true
-                            ) { value ->
-                                alterIdText = value
-                                update { copy(alterId = value.toIntOrNull() ?: 0) }
+
+                        when (draft.protocol) {
+                            Protocol.VLESS, Protocol.VMESS -> {
+                                Field("${draft.protocol.label} UUID", draft.uuid) { update { copy(uuid = it) } }
+                                if (draft.protocol == Protocol.VLESS) {
+                                    Field("VLESS encryption (none or mlkem…)", draft.vlessEncryption) {
+                                        update { copy(vlessEncryption = it) }
+                                    }
+                                }
+                                if (draft.protocol == Protocol.VMESS) {
+                                    Field(
+                                        "Alter ID",
+                                        alterIdText,
+                                        KeyboardType.Number,
+                                        digitsOnly = true
+                                    ) { value ->
+                                        alterIdText = value
+                                        update { copy(alterId = value.ifEmpty { "0" }.toIntOrNull() ?: -1) }
+                                    }
+                                    VmessSecurityField(draft, ::update)
+                                }
                             }
-                            VmessSecurityField(draft, ::update)
+                            Protocol.TROJAN -> {
+                                Field("Trojan Password", draft.password) { update { copy(password = it) } }
+                            }
+                            else -> Unit
                         }
-                        TransportFields(draft) { block -> update(block) }
+                        TransportFields(draft, ::update)
                         AdvancedTlsFields(draft, ::update)
-                    }
-                    Protocol.TROJAN -> {
-                        Field("Password", draft.password) { update { copy(password = it) } }
-                        TransportFields(draft) { block -> update(block) }
-                    }
-                    Protocol.SSH -> {
-                        Field("Username", draft.username) { update { copy(username = it) } }
-                        Field("Password", draft.password) { update { copy(password = it) } }
-                    }
-                    Protocol.SLOWDNS -> {
-                        Field("SSH username", draft.username) {
-                            update { copy(username = it) }
-                        }
-                        Field("SSH password", draft.password) {
-                            update { copy(password = it) }
-                        }
-                    }
-                }
-
-                Field(
-                    "Valid for (days, optional)",
-                    expiryDaysText,
-                    KeyboardType.Number,
-                    digitsOnly = true
-                ) { value ->
-                    expiryDaysText = value
-                    expiryEdited = true
-                    val days = value.toLongOrNull() ?: 0L
-                    update {
-                        copy(
-                            expiresAt = if (days > 0L) {
-                                System.currentTimeMillis() + days * DAY_MS
-                            } else 0L
-                        )
-                    }
-                }
-
-                val message = error
-                if (message != null) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(message, color = BdColors.Danger, fontSize = 13.sp)
-                }
-
-                Spacer(Modifier.height(18.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    TextButton(onClick = onDismiss) {
-                        Text("Cancel", color = BdColors.InkSoft)
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = BdColors.Teal,
-                        modifier = Modifier.clickable {
-                            // Normalize saved values here (not while typing) so
-                            // editing, clearing and selection stay intact.
-                            val normalized = draft.copy(
-                                port = portText.toIntOrNull() ?: 0,
-                                alterId = alterIdText.toIntOrNull() ?: 0,
-                                expiresAt = if (expiryEdited) {
-                                    val days = expiryDaysText.toLongOrNull() ?: 0L
-                                    if (days > 0L) {
+                        Field(
+                            "Valid for (days, optional)",
+                            expiryDaysText,
+                            KeyboardType.Number,
+                            digitsOnly = true
+                        ) { value ->
+                            expiryDaysText = value
+                            expiryEdited = true
+                            val days = value.toLongOrNull() ?: 0L
+                            update {
+                                copy(
+                                    expiresAt = if (days > 0L) {
                                         System.currentTimeMillis() + days * DAY_MS
                                     } else 0L
-                                } else draft.expiresAt,
-                                server = draft.server.trim(),
-                                uuid = draft.uuid.trim(),
-                                username = draft.username.trim(),
-                                sni = draft.sni.trim(),
-                                wsPath = draft.wsPath.trim(),
-                                wsHost = draft.wsHost.trim(),
-                                tlsFingerprint = Profile.normalizeTlsFingerprint(draft.tlsFingerprint),
-                                alpn = Profile.normalizeAlpn(draft.alpn),
-                                resolver = draft.resolver.trim(),
-                                dnsDomain = draft.dnsDomain.trim(),
-                                publicKey = normalizePublicKey(draft.publicKey)
-                            )
-                            val prepared = normalized.copy(
-                                name = normalized.name.ifBlank { normalized.server },
-                                sni = normalized.sni.ifBlank { normalized.server },
-                                wsHost = normalized.wsHost.ifBlank { normalized.server },
-                                vlessEncryption = normalized.vlessEncryption.trim().ifBlank { "none" }
-                            )
-                            val problem = validate(prepared)
-                            if (problem != null) {
-                                error = problem
-                            } else {
-                                onSave(prepared)
+                                )
                             }
                         }
-                    ) {
-                        Text(
-                            "Save",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            modifier = Modifier.padding(horizontal = 26.dp, vertical = 11.dp)
-                        )
                     }
+                }
+            }
+            error?.let { Text(it, color = BdColors.Danger, fontSize = 13.sp) }
+            Surface(shape = RoundedCornerShape(8.dp), color = BdColors.TealDeep,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp).clickable {
+                    // Normalize saved values here (not while typing) so
+                    // editing, clearing and selection stay intact.
+                    val normalized = draft.copy(
+                        port = portText.toIntOrNull() ?: 0,
+                        expiresAt = if (expiryEdited) {
+                            val days = expiryDaysText.toLongOrNull() ?: 0L
+                            if (days > 0L) {
+                                System.currentTimeMillis() + days * DAY_MS
+                            } else 0L
+                        } else draft.expiresAt,
+                        server = draft.server.trim(),
+                        uuid = draft.uuid.trim(),
+                        username = draft.username.trim(),
+                        sni = draft.sni.trim(),
+                        wsPath = draft.wsPath.trim(),
+                        wsHost = draft.wsHost.trim(),
+                        tlsFingerprint = Profile.normalizeTlsFingerprint(draft.tlsFingerprint),
+                        alpn = Profile.normalizeAlpn(draft.alpn),
+                        resolver = if (draft.resolver == initialProfile.resolver) draft.resolver else
+                            draft.resolver.split(',').map { it.trim() }.filter { it.isNotBlank() }.distinct().joinToString(","),
+                        dnsDomain = if (draft.dnsDomain == initialProfile.dnsDomain) draft.dnsDomain else draft.dnsDomain.trim(),
+                        publicKey = if (draft.publicKey == initialProfile.publicKey) draft.publicKey else normalizePublicKey(draft.publicKey)
+                    )
+                    val prepared = normalized.copy(
+                        name = normalized.name.ifBlank { normalized.server },
+                        sni = if (normalized.protocol.usesXray) normalized.sni.ifBlank { normalized.server } else normalized.sni,
+                        wsHost = if (normalized.protocol.usesXray) normalized.wsHost.ifBlank { normalized.server } else normalized.wsHost,
+                        vlessEncryption = if (normalized.protocol == Protocol.VLESS)
+                            normalized.vlessEncryption.trim().ifBlank { "none" } else normalized.vlessEncryption
+                    )
+                    val problem = validate(prepared)
+                    if (problem != null) {
+                        dnsExpanded = true
+                        error = problem
+                    } else {
+                        onSave(prepared)
+                    }
+                }
+            ) {
+                Row(Modifier.padding(13.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Save, null, tint = Color.White)
+                    Spacer(Modifier.width(10.dp))
+                    Text("SAVE SERVER", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
             }
         }
     }
 }
 
+internal fun Profile.showDnsFields(expanded: Boolean): Boolean = slowDnsOn && (expanded || !protocol.usesSsh)
+
+@Composable
+private fun Caption(text: String) {
+    Text(text, Modifier.padding(bottom = 4.dp), color = BdColors.Ink, fontWeight = FontWeight.Bold,
+        fontSize = 12.sp, lineHeight = 15.sp)
+}
+
+@Composable
+private fun HttpChoice(label: String, enabled: Boolean, change: (Boolean) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Caption(label)
+    Box {
+        Surface(onClick = { expanded = true }, color = Color.White, shape = RoundedCornerShape(7.dp),
+            border = BorderStroke(1.dp, BdColors.Stroke)) {
+            Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (enabled) "HTTP" else "None", Modifier.weight(1f), fontSize = 14.sp)
+                Icon(Icons.Outlined.ArrowDropDown, null)
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            listOf(false, true).forEach { http ->
+                DropdownMenuItem(text = { Text(if (http) "HTTP" else "None") }, onClick = {
+                    change(http)
+                    expanded = false
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun SshSettings(draft: Profile, port: String, setPort: (String) -> Unit,
+                        update: (Profile.() -> Profile) -> Unit) {
+    val options = draft.sshOptions
+    val host = draft.sshProxy.substringBeforeLast(':')
+    val proxyPort = draft.sshProxy.substringAfterLast(':', "8080")
+    SectionHeader("SSH Settings")
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1.3f)) { Field("SSH Host", draft.server, KeyboardType.Uri) { update { copy(server = it) } } }
+        Column(Modifier.weight(1f)) { Field("SSH Port", port, KeyboardType.Number, true) { value ->
+            setPort(value)
+            update { copy(port = value.toIntOrNull() ?: 0) }
+        } }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1f)) { Field("Username", draft.username) { update { copy(username = it) } } }
+        Column(Modifier.weight(1f)) { Field("Password", draft.password) { update { copy(password = it) } } }
+    }
+    if (draft.slowDnsOn) Text("Payload and proxy apply to direct SSH only.",
+        color = BdColors.InkSoft, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
+    SectionHeader("Payload Settings")
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1.5f)) {
+            Caption("Payload")
+            OutlinedTextField(value = draft.sshPayload, onValueChange = { update { copy(sshPayload = it) } },
+                maxLines = 5, shape = RoundedCornerShape(7.dp), colors = editorFieldColors())
+        }
+        Column(Modifier.weight(1f)) { HttpChoice("Type", options.payloadEnabled) { enabled ->
+            update { copy(sshOptions = options.copy(payloadEnabled = enabled)) }
+        } }
+    }
+    Spacer(Modifier.height(10.dp))
+    SectionHeader("Proxy Settings")
+    HttpChoice("Proxy Type", draft.proxyOn) { enabled -> update { copy(sshOptions = options.copy(enabled = enabled)) } }
+    Spacer(Modifier.height(10.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1.5f)) { Field("Proxy Host", host, KeyboardType.Uri) { value ->
+            update { copy(sshProxy = "$value:$proxyPort", sshOptions = options.copy(enabled = proxyOn)) }
+        } }
+        Column(Modifier.weight(1f)) { Field("Proxy Port", proxyPort, KeyboardType.Number, true) { value ->
+            update { copy(sshProxy = "$host:$value", sshOptions = options.copy(enabled = proxyOn)) }
+        } }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(Modifier.weight(1f)) { Field("Proxy Username (optional)", options.username) { value ->
+            update { copy(sshOptions = options.copy(username = value)) }
+        } }
+        Column(Modifier.weight(1f)) { Field("Proxy Password (optional)", options.password) { value ->
+            update { copy(sshOptions = options.copy(password = value)) }
+        } }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TransportFields(draft: Profile, update: (Profile.() -> Profile) -> Unit) {
+    val webSocket = draft.wsPath.isNotBlank()
+    var lastPath by remember { mutableStateOf("/") }
+    var networkMenu by remember { mutableStateOf(false) }
+    ExposedDropdownMenuBox(expanded = networkMenu, onExpandedChange = { networkMenu = it }) {
+        OutlinedTextField(
+            value = if (webSocket) "WebSocket" else "TCP", onValueChange = {}, readOnly = true,
+            label = { Text("Transport") },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = networkMenu) },
+            modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable).fillMaxWidth(),
+            colors = editorFieldColors()
+        )
+        ExposedDropdownMenu(expanded = networkMenu, onDismissRequest = { networkMenu = false }) {
+            listOf("TCP", "WebSocket").forEach { label ->
+                DropdownMenuItem(text = { Text(label) }, onClick = {
+                    if (webSocket) lastPath = draft.wsPath
+                    update { copy(wsPath = if (label == "TCP") "" else lastPath) }
+                    networkMenu = false
+                })
+            }
+        }
+    }
+    Spacer(Modifier.height(10.dp))
     var securityMenu by remember { mutableStateOf(false) }
     ExposedDropdownMenuBox(expanded = securityMenu, onExpandedChange = { securityMenu = it }) {
         OutlinedTextField(
@@ -1259,7 +1376,7 @@ private fun TransportFields(draft: Profile, update: (Profile.() -> Profile) -> U
     }
     Spacer(Modifier.height(10.dp))
     Field("TLS SNI / server name (optional)", draft.sni) { update { copy(sni = it.trim()) } }
-    Field("WebSocket path (optional)", draft.wsPath) { update { copy(wsPath = it.trim()) } }
+    Field("WebSocket path (blank for TCP)", draft.wsPath) { update { copy(wsPath = it.trim()) } }
     Field("WebSocket Host (optional)", draft.wsHost) { update { copy(wsHost = it.trim()) } }
 }
 
@@ -1338,9 +1455,11 @@ private fun AdvancedTlsFields(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
-            Text("Allow Insecure", fontSize = 14.sp, color = BdColors.Ink)
+            Text("Self-signed certificate", fontSize = 14.sp, color = BdColors.Ink)
             Text(
-                "Skip TLS certificate verification. OFF by default; enable only for self-signed servers.",
+                "For a server whose certificate is not publicly trusted. " +
+                    "Certificate verification is never skipped: the app pins this " +
+                    "server's certificate instead. OFF by default.",
                 fontSize = 12.sp,
                 color = BdColors.InkSoft
             )
@@ -1352,6 +1471,7 @@ private fun AdvancedTlsFields(
         )
     }
 
+    if (draft.protocol == Protocol.TROJAN) return
     Row(
         Modifier
             .fillMaxWidth()
@@ -1361,7 +1481,11 @@ private fun AdvancedTlsFields(
         Column(Modifier.weight(1f)) {
             Text("Multiplexing", fontSize = 14.sp, color = BdColors.Ink)
             Text(
-                "OFF by default. ON pools multiple logical streams over one connection.",
+                if (draft.usesDnstt) {
+                    "Recommended for the DNS bridge."
+                } else {
+                    "OFF by default. ON pools multiple logical streams over one connection."
+                },
                 fontSize = 12.sp,
                 color = BdColors.InkSoft
             )
@@ -1369,8 +1493,10 @@ private fun AdvancedTlsFields(
         Spacer(Modifier.width(10.dp))
         Switch(
             // Multiplex stays OFF unless this profile explicitly enables it;
-            // legacy profiles without the field also resolve to OFF.
-            checked = draft.multiplex ?: false,
+            // legacy profiles without the field also resolve to OFF. A SlowDNS
+            // profile is the exception: its bridge multiplexes by default
+            // (XrayConfigBuilder.shouldUseMultiplex) whatever the stored value.
+            checked = draft.multiplex ?: draft.usesDnstt,
             onCheckedChange = { checked -> update { copy(multiplex = checked) } }
         )
     }
@@ -1431,49 +1557,20 @@ private fun SectionHeader(title: String) {
     Spacer(Modifier.height(8.dp))
 }
 
-@Composable
-private fun SlowDnsTypeRow(dnsType: DnsType, hcMode: Boolean) {
-    OutlinedTextField(
-        value = dnsType.label,
-        onValueChange = {},
-        readOnly = true,
-        label = { Text("Type") },
-        supportingText = {
-            Text(
-                if (hcMode) {
-                    "Passed to the separate HTTP Custom HC client -type over UDP/53. " +
-                        "Supported: ${DnsType.HC_CHOICES}. TXT=16, NULL=10, FT=DNSKEY (48), " +
-                        "RX=HTTPS (65), VX=SVCB (64); AUTO probes these with real HC tunnels."
-                } else {
-                    "Passed to dnstt-client -type over UDP/53. Supported: " +
-                        "${DnsType.SUPPORTED_CHOICES}. RX maps to HTTPS (QTYPE 65), " +
-                        "VX maps to SVCB (QTYPE 64); FT/ST need the separate HTTP Custom " +
-                        "HC client and are disabled for standard SlowDNS."
-                },
-                fontSize = 12.sp
-            )
-        },
-        modifier = Modifier.fillMaxWidth(),
-        colors = editorFieldColors()
-    )
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SlowDnsSettingsFields(
     draft: Profile,
     update: (Profile.() -> Profile) -> Unit
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var resolverMenu by remember { mutableStateOf(false) }
-    var mtuText by remember { mutableStateOf(draft.mtu.toString()) }
+    Caption("Resolver")
     ExposedDropdownMenuBox(expanded = resolverMenu, onExpandedChange = { resolverMenu = it }) {
         OutlinedTextField(
             value = draft.resolverMode.label,
             onValueChange = {},
             readOnly = true,
-            label = { Text("DNS Resolver") },
+            leadingIcon = { Icon(Icons.Outlined.Hub, null, tint = BdColors.TealDeep) },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = resolverMenu) },
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
@@ -1483,17 +1580,7 @@ private fun SlowDnsSettingsFields(
         ExposedDropdownMenu(expanded = resolverMenu, onDismissRequest = { resolverMenu = false }) {
             ResolverMode.entries.forEach { mode ->
                 DropdownMenuItem(
-                    text = {
-                        Column {
-                            Text(mode.label)
-                            Text(
-                                if (mode == ResolverMode.AUTO) "Detect a working resolver with real probes"
-                                else "Enter a resolver address yourself",
-                                fontSize = 12.sp,
-                                color = BdColors.InkSoft
-                            )
-                        }
-                    },
+                    text = { Text(mode.label) },
                     onClick = {
                         update { copy(resolverMode = mode) }
                         resolverMenu = false
@@ -1504,25 +1591,34 @@ private fun SlowDnsSettingsFields(
     }
     Spacer(Modifier.height(10.dp))
     if (draft.resolverMode == ResolverMode.MANUAL) {
-        Field("Resolver address (host or host:port)", draft.resolver, KeyboardType.Uri) {
-            update { copy(resolver = it) }
+        val addresses = draft.resolver.split(',')
+        addresses.forEachIndexed { index, address ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    Field("DNS ${index + 1} (host or host:port)", address, KeyboardType.Uri) { value ->
+                        update { copy(resolver = addresses.toMutableList().apply { set(index, value) }.joinToString(",")) }
+                    }
+                }
+                TextButton(onClick = {
+                    update { copy(resolver = addresses.filterIndexed { i, _ -> i != index }.joinToString(",")) }
+                }) { Text("Delete", color = BdColors.Danger) }
+            }
         }
-    } else {
-        Text(
-            "Detected on connect using real DNS and tunnel connectivity checks.",
-            fontSize = 12.sp,
-            color = BdColors.InkSoft,
-            modifier = Modifier.padding(start = 4.dp, bottom = 12.dp)
-        )
+        TextButton(enabled = addresses.none { it.isBlank() }, onClick = { update { copy(resolver = "$resolver,") } }) {
+            Text("+ Add DNS", color = BdColors.TealDeep)
+        }
     }
 
-    Field("Nameserver (SlowDNS tunnel domain)", draft.dnsDomain, KeyboardType.Uri) {
-        update { copy(dnsDomain = it) }
+    var advanced by remember { mutableStateOf(false) }
+    DnsTypeField(draft, advanced, update)
+    Spacer(Modifier.height(12.dp))
+    Field("Nameserver (SlowDNS tunnel domain)", draft.dnsDomain, KeyboardType.Uri) { update { copy(dnsDomain = it) } }
+    Field("Public Key (64 hex characters)", draft.publicKey) { update { copy(publicKey = it) } }
+    TextButton(onClick = { advanced = !advanced }) {
+        Text(if (advanced) "Hide advanced settings" else "Advanced · ${if (draft.hcMode) "HC" else "Standard"}", color = BdColors.TealDeep)
     }
-    Field("Public Key (64 hex characters)", draft.publicKey) {
-        update { copy(publicKey = it) }
-    }
-
+    if (!advanced) return
+    var mtuText by remember { mutableStateOf(draft.mtu.toString()) }
     Row(
         Modifier
             .fillMaxWidth()
@@ -1545,7 +1641,7 @@ private fun SlowDnsSettingsFields(
                 update {
                     copy(
                         hcMode = checked,
-                        dnsType = if (checked && !dnsType.hcSupported) DnsType.AUTO else dnsType
+                        dnsType = if (if (checked) dnsType.hcSupported else dnsType.supported) dnsType else DnsType.AUTO
                     )
                 }
             }
@@ -1564,16 +1660,22 @@ private fun SlowDnsSettingsFields(
             update { copy(mtu = parsed?.coerceIn(512, 4096) ?: mtu) }
         }
     }
+    TestResolverButton(draft)
+}
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DnsTypeField(draft: Profile, advanced: Boolean, update: (Profile.() -> Profile) -> Unit) {
     var typeMenu by remember { mutableStateOf(false) }
     val currentTypeSupported = if (draft.hcMode) draft.dnsType.hcSupported else draft.dnsType.supported
+    Caption("DNS Type")
     ExposedDropdownMenuBox(expanded = typeMenu, onExpandedChange = { typeMenu = it }) {
         OutlinedTextField(
             value = if (currentTypeSupported) draft.dnsType.label
                 else "${draft.dnsType.label} (unsupported)",
             onValueChange = {},
             readOnly = true,
-            label = { Text("DNS Type") },
+            leadingIcon = { Icon(Icons.Outlined.VerifiedUser, null, tint = BdColors.TealDeep) },
             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = typeMenu) },
             modifier = Modifier
                 .menuAnchor(MenuAnchorType.PrimaryNotEditable)
@@ -1581,9 +1683,9 @@ private fun SlowDnsSettingsFields(
             colors = editorFieldColors()
         )
         ExposedDropdownMenu(expanded = typeMenu, onDismissRequest = { typeMenu = false }) {
-            DnsType.menuEntries.forEach { type ->
-                val enabled = if (draft.hcMode) type.hcSupported else type.supported
-                if (!draft.hcMode && type == DnsType.FT) return@forEach
+            val types = listOf(DnsType.AUTO, DnsType.RX, DnsType.VX, DnsType.FT, DnsType.TXT, DnsType.NULL)
+            (if (advanced) (types + DnsType.menuEntries).distinct() else types).forEach { type ->
+                val enabled = type == DnsType.FT || if (draft.hcMode) type.hcSupported else type.supported
                 DropdownMenuItem(
                     enabled = enabled,
                     text = {
@@ -1617,7 +1719,7 @@ private fun SlowDnsSettingsFields(
                         }
                     },
                     onClick = {
-                        update { copy(dnsType = type) }
+                        update { copy(dnsType = type, hcMode = hcMode || type == DnsType.FT) }
                         typeMenu = false
                     }
                 )
@@ -1638,8 +1740,12 @@ private fun SlowDnsSettingsFields(
             modifier = Modifier.padding(start = 4.dp, top = 6.dp)
         )
     }
-    Spacer(Modifier.height(12.dp))
+}
 
+@Composable
+private fun TestResolverButton(draft: Profile) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var testing by remember { mutableStateOf(false) }
     var probeStatus by remember { mutableStateOf<String?>(null) }
     Surface(
@@ -1733,6 +1839,9 @@ private fun Field(
         lastReported = value
     }
 
+    Caption(label)
+    var reveal by remember { mutableStateOf(false) }
+    val secret = label.contains("Password")
     OutlinedTextField(
         value = state,
         onValueChange = { incoming ->
@@ -1763,11 +1872,15 @@ private fun Field(
             lastReported = clean
             onChange(clean)
         },
-        label = { Text(label) },
-        singleLine = !wrap,
-        maxLines = if (wrap) 6 else 1,
+        shape = RoundedCornerShape(7.dp),
+        visualTransformation = if (secret && !reveal) PasswordVisualTransformation() else VisualTransformation.None,
+        trailingIcon = if (secret) {{ IconButton(onClick = { reveal = !reveal }) {
+            Icon(if (reveal) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff, "Toggle password visibility")
+        } }} else null,
+        singleLine = secret || !wrap,
+        maxLines = if (wrap && !secret) 6 else 1,
         keyboardOptions = KeyboardOptions(
-            keyboardType = keyboardType,
+            keyboardType = if (secret) KeyboardType.Password else keyboardType,
             imeAction = ImeAction.Done
         ),
         keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
@@ -1881,52 +1994,54 @@ private fun vlessEncryptionReason(raw: String): String? {
     return null
 }
 
-private fun validate(profile: Profile): String? {
+internal fun validate(profile: Profile): String? {
     if (profile.server.isBlank()) return "Server address is required"
+    if (profile.server.trim().any { it.isWhitespace() || it in "/?#@" }) return "Enter a host without a URL or path"
     if (profile.port !in 1..65535) return "Port must be 1-65535"
+    if (profile.protocol.usesXray) {
+        if (profile.security !in listOf("tls", "none")) return "Choose TLS or None"
+        if (profile.wsPath.isNotBlank() && !profile.wsPath.startsWith('/')) return "WebSocket path must start with /"
+        if (!Profile.tlsFingerprintSupported(profile.tlsFingerprint)) return "Unsupported TLS fingerprint"
+        if (!Profile.alpnSupported(profile.alpn)) return "ALPN must be http/1.1, h2 or h2,http/1.1"
+    }
 
     val hasNameserver = profile.dnsDomain.isNotBlank()
     val normalizedPublicKey = normalizePublicKey(profile.publicKey)
     val hasPublicKey = normalizedPublicKey.isNotBlank()
-    if (hasNameserver != hasPublicKey) {
-        return "Nameserver and Public Key must both be set, or both left empty"
+    if (profile.protocol == Protocol.SSH && profile.proxyOn && ':' in profile.sshOptions.username) {
+        return "Proxy username cannot contain a colon"
     }
-    if (hasPublicKey && !HEX64.matches(normalizedPublicKey)) {
-        return "Public Key must be exactly 64 hexadecimal characters"
+    if (profile.protocol == Protocol.SSH && profile.proxyOn &&
+        com.bdallnet.vpn.net.SshHttp.proxyAddress(profile.sshProxy) == null) {
+        return "Enter the HTTP proxy as host:port"
     }
-    val typeSupported = if (profile.hcMode) profile.dnsType.hcSupported else profile.dnsType.supported
-    if ((hasNameserver || profile.protocol == Protocol.SLOWDNS) &&
-        profile.dnsType != DnsType.AUTO && !typeSupported
-    ) {
-        return if (profile.hcMode) {
-            "DNS type ${profile.dnsType.label} is not supported by the HTTP Custom HC " +
-                "client. Choose ${DnsType.HC_CHOICES}."
-        } else {
-            "DNS type ${profile.dnsType.label} is not supported by the bundled " +
-                "dnstt-client. Choose ${DnsType.SUPPORTED_CHOICES}."
+    if (profile.slowDnsOn) {
+        if (!hasNameserver || !hasPublicKey) return "SlowDNS requires both Nameserver and Public Key"
+        if (!HEX64.matches(com.bdallnet.vpn.core.SlowDnsSupport.normalizePubkey(normalizedPublicKey))) {
+            return "Public Key must contain 32 bytes in hexadecimal or base64"
         }
-    }
-    if (profile.resolverMode == ResolverMode.MANUAL && profile.resolver.isBlank() &&
-        (hasNameserver || profile.protocol == Protocol.SLOWDNS)
-    ) {
-        return "Manual DNS resolver address is required"
+        val typeSupported = if (profile.hcMode) profile.dnsType.hcSupported else profile.dnsType.supported
+        if (profile.dnsType != DnsType.AUTO && !typeSupported) {
+            val choices = if (profile.hcMode) DnsType.HC_CHOICES else DnsType.SUPPORTED_CHOICES
+            return "DNS type ${profile.dnsType.label} is unsupported. Choose $choices."
+        }
+        if (profile.resolverMode == ResolverMode.MANUAL) {
+            val entries = profile.resolver.split(',').map { it.trim() }
+            if (entries.any { !com.bdallnet.vpn.core.SlowDnsSupport.validResolver(it) }) {
+                return "Enter a valid address for each manual DNS server"
+            }
+        }
     }
 
     return when (profile.protocol) {
         Protocol.VLESS -> when {
-            profile.uuid.isBlank() -> "UUID is required for VLESS"
-            !Profile.tlsFingerprintSupported(profile.tlsFingerprint) ->
-                "Unsupported TLS fingerprint '${profile.tlsFingerprint}'"
-            !Profile.alpnSupported(profile.alpn) ->
-                "ALPN must be http/1.1, h2 or h2,http/1.1"
+            !LinkImporter.UUID_REGEX.matches(profile.uuid.trim()) -> "Enter a valid VLESS UUID"
             else -> vlessEncryptionReason(profile.vlessEncryption)
         }
         Protocol.VMESS -> when {
-            profile.uuid.isBlank() -> "UUID is required for VMess"
-            !Profile.tlsFingerprintSupported(profile.tlsFingerprint) ->
-                "Unsupported TLS fingerprint '${profile.tlsFingerprint}'"
-            !Profile.alpnSupported(profile.alpn) ->
-                "ALPN must be http/1.1, h2 or h2,http/1.1"
+            !LinkImporter.UUID_REGEX.matches(profile.uuid.trim()) -> "Enter a valid VMess UUID"
+            profile.alterId !in 0..65535 -> "VMess Alter ID must be 0–65535"
+            profile.vmessSecurity !in LinkImporter.VMESS_SECURITY -> "Select a supported VMess security option"
             else -> null
         }
         Protocol.TROJAN ->
